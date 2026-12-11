@@ -1,49 +1,59 @@
 # SuperPOD PD-Disaggregated Decode-KV Prefix Reuse (`prefill-`)
 
-Research & experimental prototype for **reusing Decode-generated KVCache as cross-phase Prefix Cache under standard Prefill-Decode (PD) disaggregation** on Ascend 910C SuperPOD clusters (`npu1-23` Prefill ↔ `npu1-32` Decode).
+Research prototype & quantitative evaluation suite for **reusing Decode-generated KVCache as cross-phase Prefix Cache under standard Prefill-Decode (PD) disaggregation** on Ascend 910C SuperPOD nodes (`npu1-23` Prefill ↔ `npu1-32` Decode), benchmarked end-to-end on real multi-turn software-engineering agent trajectories (**`nvidia/Open-SWE-Traces` v2.0**).
 
-## Research Motivation & Targets
-Under standard PD disaggregation in multi-turn closed-loop agentic workloads (e.g., **Open-SWE-Traces v2.0**), Decode nodes generate new context tokens in HBM and discard them on request completion, forcing Prefill nodes to recompute every previous turn's output on Turn $t+1$. Even when naive decode-side offloading is enabled, existing frameworks suffer from:
-1. **TPOT Boundary Spikes & EOS HBM Hold-for-Flush**: Synchronous copies or uncoalesced D2H slices stall decoding, while bulk post-EOS flush locks D-side HBM slots.
-2. **Cross-Phase Alignment Seams & Short-Output Evaporation**: In Open-SWE v2.0, **45.0%** of agent turns output `< 128` tokens (tool calls), causing coarse `128`-token page offload to lose both unaligned `[Prompt Tail + Decode Head]` seams and short outputs.
-3. **Tight-Loop Visibility Blind Spot (`PutEnd` Lag)**: Back-to-back agent turns arriving within `0–50 ms` miss newly offloaded decode pages awaiting async directory `PutEnd` propagation.
-4. **Cross-Node Pull Serialization Overhead**: Pulling fine-grained sub-pages sequentially inflates cross-node TTFT.
+## Core Architecture & Research Contributions
 
-### Quantitative Experimental Goals
-- **Online Decode Zero-Degradation**: Mean & P99 TPOT fluctuation `< 2%` vs. no-writeback baseline; EOS HBM slot hold latency `< 0.5 ms`.
-- **High Historical Prefix Reuse on Open-SWE v2.0**: Reusable historical token reuse rate `> 95%`, cutting Prefill recomputation by `60%–85%+` across mixed short tool-call and long reasoning turns.
-- **Zero Tight-Loop Visibility Loss**: `0` `PutEnd` lag misses at `0 ms` inter-turn interval via two-phase optimistic pre-publish (`FLUSHING → READY`).
-- **Low End-to-End Multi-Turn TTFT**: Eliminate sub-page cross-node pull serialization overhead via batched pipelined transfer (`OP_BATCH_GET`).
+Under standard PD disaggregation in closed-loop multi-turn agentic workloads, Decode nodes discard newly generated KVCache upon request completion, forcing Prefill nodes to repeatedly recompute prior turns' reasoning and tool-call outputs. Our system resolves all four bottlenecks without modifying the core PD separation paradigm:
 
-## Experimental Iterations & Key Results (Open-SWE v2.0 on Ascend 910C 1P1D)
+1. **Zero-Stall Asynchronous Decode Offload Hot Path (`src/decode_kvcache_offload_overlay.py` v4)**:
+   - Replaces upstream SGLang's blocking `ack.finish_event.synchronize()` on in-flight D2H transfers with non-blocking `ack.finish_event.query()` reaping (`5.2–6.1 us` sync overhead, `≤ 1` decode step EOS HBM hold).
+   - Eliminates `98.8%–99.7%` of unconditional per-step TP `all_reduce` barriers via a mathematically lockstep fast-path skip.
+2. **Dual-Granularity Micro-Flush (`128`-tok Macro-Stride + `16`/`32`-tok EOS Sub-Page Tail)**:
+   - Captures the **45.0%** of Open-SWE v2.0 turns shorter than `128` tokens (tool calls) and seamlessly coalesces unaligned `[Prefill Tail + Decode Head]` seams while profiling the Ascend 910C `block_table` `page_size` Pareto frontier (`p16 / p32 / p64 / p128`).
+3. **Two-Phase Fire-and-Forget Async Pre-Publish (`FLUSHING → READY`) + Vectored Single-RTT Batch Pull (`src/superpod_dram_store.py` v4)**:
+   - Offloads `OP_PREPUBLISH_NOACK` to a dedicated background thread (`13.2–16.8 us` on Decode critical path), eliminating `100%` of tight-loop `0 ms` inter-turn `PutEnd` visibility misses (`0` misses, `382–1,052` rescued queries).
+   - Replaces serial per-page RPCs with zero-copy `socket.sendmsg` vectored `OP_BATCH_GET` + Ascend hardware `kernel_ascend` KV exchange.
+4. **Cross-Node `O(1)` Prefix-Chain Ancestor-Heat Promotion + Leaf-First Eviction (`ancestor_heat`)**:
+   - Prevents cross-node prefix-chain avalanche under constrained multi-tenant DRAM budgets, cutting stranded orphan pages by **`-80.5%` (`5.14×`)**, boosting historical reuse **`+11.16 pp`** over Naive Local LRU (`+5.45 pp` above bounded `G1`), and reducing P99 TTFT by **`-29.2%`**.
 
-![Open-SWE v2.0 Iterative Progression](reports/open_swe_v2_iterations.png)
+---
 
-All experiments run on real 2-node Ascend 910C (`npu1-23` Prefill TP=2 + PD Router ↔ `npu1-32` Decode TP=2 + D-Local Host DRAM KV Pool) using `Qwen2.5-7B-Instruct` (BF16) and genuine `nvidia/Open-SWE-Traces` (`config=v2.0`: `claudecode`, `openhands`, `sweagent`, 45% short turns `<128` tok).
+## End-to-End Experimental Progression (Iterations 0 → 5)
 
-| Iteration / Config | Historical Reuse (%) | Redundant Recompute (tok) | P90 TTFT (ms) | Output Tput (tok/s) | Report |
-| --- | --- | --- | --- | --- | --- |
-| Iter 1 · G1 No-Decode-Reuse (Eager) | `90.20` | `10,436` | `1,736.9` | `81.8` | [iter01](reports/iter01_baseline_and_bottleneck.md) |
-| Iter 1 · G2 Upstream Default (thresh=256) | `95.52` | `4,762` (`-54.4%`) | `1,770.5` | `81.4` | [iter01](reports/iter01_baseline_and_bottleneck.md) |
-| Iter 2 · G4b Dual-Granularity + `OP_BATCH_GET` | `99.65` | `370` (`-96.5%`) | `1,766.1` | `81.7` | [iter02](reports/iter02_dual_granularity_prepublish.md) |
-| Iter 3 · G1 No-Reuse (NPU Graph, 6-conc) | `90.16` | `10,478` | `3,191.9` | `253.7` | [iter03](reports/iter03_final_validation.md) |
-| Iter 3 · G3 No-PrePublish (6-conc, 0.05ms) | `97.84` | `2,306` (52 lag misses) | `4,361.3` | `236.9` | [iter03](reports/iter03_final_validation.md) |
-| **Iter 3 · G4 Proposed v3 (Full System)** | **`99.65`** | **`372` (`-96.4%`)** | **`2,093.9` (`-34.4%`)** | **`263.1` (`+3.7%`)** | **[iter03](reports/iter03_final_validation.md)** |
+![Open-SWE v2.0 Iterations 1-5 Progression](reports/open_swe_v2_iterations.png)
+
+All end-to-end evaluations run on dual Ascend 910C nodes (`npu1-23` Prefill TP=2 + SGLang PD Router ↔ `npu1-32` Decode TP=2 + D-Local Host DRAM KV Pool), `Qwen2.5-7B-Instruct` BF16, and real **`nvidia/Open-SWE-Traces` (`config=v2.0`: `claudecode`, `openhands`, `sweagent`)**.
+
+### Summary Across Iterations
+
+| Iteration / Key Run | Scale & Mode | Historical Reuse (%) | Redundant Recompute | Decode TPOT / Key Highlight | Report |
+| --- | --- | ---: | ---: | --- | --- |
+| Iter 0 · HW Micro-Bench | 910C SDMA + Cross-Node HCCS | — | — | `16-tok` SDMA `41.6 GB/s`; HCCS `111.0 GB/s`; EOS hold `0.086 ms` | [iter00](results/iter00_hw_microbench.json) |
+| Iter 1 · G1 No-Reuse vs G2 Default | 6 traj × 8 turns, 3-conc Eager | `90.20%` → `95.52%` | `10,436 → 4,762` | Exposed hidden `prefetch_threshold=256` & 0% gain on `<128` turns | [iter01](reports/iter01_baseline_and_bottleneck.md) |
+| Iter 2 · G4b Dual-Gran + `OP_BATCH_GET` | 6 traj × 8 turns, 3-conc Eager | **`99.65%`** | **`370` (`-96.5%`)** | `11.4×` fewer pull RPCs (`956 → 84`), Mean TTFT `-24.0%` | [iter02](reports/iter02_dual_granularity_prepublish.md) |
+| Iter 3 · G4 Proposed v3 (vs G1 / G3) | 6 traj × 8 turns, 6-conc Graph | **`99.65%`** | **`372` (`-96.4%`)** | `0` lag misses (vs 52 in G3), P90 TTFT `-34.4%`, `263.1 tok/s` | [iter03](reports/iter03_final_validation.md) |
+| Iter 4 · v4 Hot-Path & Page Pareto | 6 traj × 8 turns, 6-conc Graph | **`99.29%` (p32) / `99.66%` (p16)** | **`760` / `366`** | `99.6%` `all_reduce` skip, `15 us` async prepub, `p64` `-0.5%` / `p32` `+1.8%` TPOT | [iter04](reports/iter04_tpot_and_ttft_optimization.md) |
+| **Iter 5A · Full 12-Conc Scale-Up** | **12 traj × 10 turns (120t), 12-conc** | **`99.41%` (p32) / `99.73%` (p16)** | **`1,933` (`-93.3%`) / `877` (`-96.9%`)** | **`98.8%` skip, `14.2 us` prepub, `0` lag misses, `p32` `+2.2%` TPOT** | **[iter05](reports/iter05_scaleup_and_eviction.md)** |
+| **Iter 5B · Constrained DRAM Eviction** | **120t, 16K P-HBM + 2.3GB DRAM** | **`57.00%` vs `45.84%` (LRU)** | **`-36,520` (`-20.6%` vs LRU)** | **`-80.5%` orphan pages (`1,731 → 337`), `-29.2%` P99 TTFT** | **[iter05](reports/iter05_scaleup_and_eviction.md)** |
+
+---
 
 ## Repository Structure
-- `datasets/`: Open-SWE v2.0 fetcher (`fetch_open_swe_v2.py`) and curated 12-trajectory / 120-turn benchmark (`open_swe_v2_benchmark.json`).
-- `src/`: Cross-node in-memory DRAM KV pool (`superpod_dram_store.py`) and Decode-side micro-flush + dual-granularity + pre-publish overlay (`decode_kvcache_offload_overlay.py`).
+- `datasets/`: Open-SWE v2.0 fetcher (`fetch_open_swe_v2.py`) and 12-trajectory / 120-turn benchmark (`open_swe_v2_benchmark.json`).
+- `src/`: Cross-node DRAM KV pool (`superpod_dram_store.py` v4: `OP_PREPUBLISH_NOACK`, vectored `sendmsg`, `O(1)` `ancestor_heat` eviction) and Decode offload manager overlay (`decode_kvcache_offload_overlay.py` v4: non-blocking reap, lockstep `all_reduce` skip, telemetry).
 - `benchmarks/`: Hardware micro-benchmarks (`exp_npu_microbench.py`, `exp_crossnode_hccl.py`) and closed-loop Open-SWE v2.0 PD replay evaluator (`open_swe_replay.py`).
-- `scripts/`: Remote cluster execution helper (`bhs_exec.py`, credentials via env vars only) and automated 2-node `1P1D` runner (`run_1p1d_eval.py`).
-- `results/`: Raw JSON benchmark outputs for each iteration.
-- `reports/`: Per-iteration quantitative analysis reports documenting findings, bottlenecks, and architectural improvements.
+- `scripts/`: Remote bastion executor (`bhs_exec.py`, env-var credentials only), automated 2-node `1P1D` runner (`run_1p1d_eval.py`, Two-Pass Steady-State Protocol), and figure generator (`plot_iterations.py`).
+- `results/`: Raw JSON outputs for Iterations 0–5 (`iter00_*` through `iter05_*`).
+- `reports/`: Per-iteration quantitative analysis reports (`iter01`–`iter05`) and rendered 300-DPI progression figure.
 
 ## Environment Variables for Cluster Execution
 Never hardcode credentials. Export locally before running `scripts/run_1p1d_eval.py`:
 ```bash
-export BHS_HOST="bhs.hkust-gz.edu.cn"
+export BHS_HOST="<bastion-ip-or-host>"
 export BHS_USER="<username>"
 export BHS_PASS="<password>"
 export NODE_P_IP="10.120.72.23"
 export NODE_D_IP="10.120.72.32"
+export REMOTE_D_DIR="/tgm_rent_data/data/<username>/decode_prefix_exp"
 ```

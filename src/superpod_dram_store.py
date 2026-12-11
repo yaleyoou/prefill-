@@ -187,13 +187,13 @@ class DramKVPoolState:
         while len(self.store) > self.max_pages:
             victim: Optional[str] = None
             if self.eviction_policy == "ancestor_heat":
+                # O(1) amortized Leaf-First Eviction: ancestor promotion keeps leaves at OrderedDict head
                 for cand in self.store.keys():
                     if not self.live_children.get(cand):
                         victim = cand
                         break
                     self.stats["leaf_first_skips"] += 1
                 if victim is None:
-                    # Fallback safety if a cycle ever existed
                     victim = next(iter(self.store.keys()))
                 del self.store[victim]
             else:

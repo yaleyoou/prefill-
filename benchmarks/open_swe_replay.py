@@ -274,7 +274,9 @@ async def main_async(args):
     async with aiohttp.ClientSession(timeout=timeout) as session:
         # Warmup Ascend CANN/ATB kernels across representative sequence lengths & multi-turn extend shapes.
         # Uses disjoint synthetic token IDs and distinct warmup extra_keys so zero prefix cache leaks into timed runs.
-        if args.steady_state_warmup:
+        if args.skip_warmup:
+            pass
+        elif args.steady_state_warmup:
             async def _warm_stream(w_idx: int):
                 w_key = f"sswarm-{run_uid}-{w_idx}"
                 base = [1000 + ((w_idx * 131 + k) % 15000) for k in range(512 + (w_idx % 4) * 256)]
@@ -376,6 +378,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--inter-turn-ms", type=float, default=0.0)
+    ap.add_argument("--skip-warmup", action="store_true")
     ap.add_argument("--steady-state-warmup", action="store_true")
     ap.add_argument("--dram-clear-host", type=str, default="")
     ap.add_argument("--dram-clear-port", type=int, default=25880)

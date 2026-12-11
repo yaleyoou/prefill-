@@ -192,7 +192,7 @@ docker logs exp-dram-pool32; exit 1"""
     p_hicache_mem_arg = (
         f"--hicache-size {args.hicache_size_p}"
         if args.hicache_size_p > 0
-        else "--hicache-ratio 1.5"
+        else f"--hicache-ratio {args.hicache_ratio_p}"
     )
     p_max_total_tokens_arg = (
         f"--max-total-tokens {args.max_total_tokens_p}"
@@ -254,7 +254,7 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
             f"--hicache-storage-backend-extra-config '{extra_cfg_json}' "
         )
     graph_args = (
-        "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 10 12 16"
+        "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 9 10 11 12 16"
         if args.enable_npu_graph_decode
         else "--disable-cuda-graph"
     )
@@ -337,11 +337,41 @@ docker logs exp-pd-router23; exit 1"""
         45,
     )
 
-    warmup_flag = (
-        f"--steady-state-warmup --dram-clear-host {NODE_D_IP} --dram-clear-port 25880"
-        if args.steady_state_warmup
-        else ""
-    )
+    if args.two_pass_steady:
+        print(f"=== [5a/5] Pass-1 Full-Shape Steady-State Warmup ({args.label}) ===", flush=True)
+        remote(
+            NODE_P_SUFFIX,
+            sudo_wrap(
+                f"""docker run --rm --name exp-pd-client23 --net=host \
+  -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -v {REMOTE_P_DIR}:/exp \
+  --entrypoint python3 {IMAGE} \
+  /exp/open_swe_replay.py \
+  --label warmup_{args.label} \
+  --router-url http://{NODE_P_IP}:16688 \
+  --model-path /exp/models/Qwen2.5-7B-Instruct \
+  --dataset-path /exp/open_swe_v2_benchmark.json \
+  --num-trajectories {args.num_trajectories} \
+  --max-turns {args.max_turns} \
+  --concurrency {args.concurrency} \
+  --inter-turn-ms {args.inter_turn_ms} \
+  --skip-warmup >/dev/null
+sleep 1.0
+curl -fsS -X POST http://{NODE_P_IP}:18000/flush_cache >/dev/null
+docker run --rm --net=host -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -v {REMOTE_P_DIR}:/exp \
+  --entrypoint python3 {IMAGE} \
+  /exp/superpod_dram_store.py --host {NODE_D_IP} --port 25880 --admin clear >/dev/null
+sleep 0.5
+echo PASS1_WARMUP_AND_FLUSH_OK"""
+            ),
+            600,
+        )
+        warmup_flag = "--skip-warmup"
+    else:
+        warmup_flag = (
+            f"--steady-state-warmup --dram-clear-host {NODE_D_IP} --dram-clear-port 25880"
+            if args.steady_state_warmup
+            else ""
+        )
     print(f"=== [5/5] Running Open-SWE v2.0 Multi-Turn Replay ({args.label}) ===", flush=True)
     out = remote(
         NODE_P_SUFFIX,
@@ -431,11 +461,13 @@ if __name__ == "__main__":
     ap.add_argument("--mem-fraction-p", type=float, default=0.70)
     ap.add_argument("--max-total-tokens-p", type=int, default=0)
     ap.add_argument("--hicache-size-p", type=int, default=0)
+    ap.add_argument("--hicache-ratio-p", type=float, default=1.5)
     ap.add_argument("--num-trajectories", type=int, default=6)
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--inter-turn-ms", type=float, default=0.0)
     ap.add_argument("--steady-state-warmup", action="store_true")
+    ap.add_argument("--two-pass-steady", action="store_true")
     ap.add_argument("--output-json", type=str, default="")
     args = ap.parse_args()
 
