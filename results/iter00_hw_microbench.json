@@ -1,0 +1,80 @@
+{
+  "cluster": {
+    "prefill_node": "npu1-23 (10.120.72.23)",
+    "decode_node": "npu1-32 (10.120.72.32)",
+    "device_name": "Ascend910_9382 (Ascend 910C)",
+    "per_node_npu_dies": 16,
+    "per_die_hbm_gb": 64,
+    "per_node_dram_tb": 2.0,
+    "software_stack": "SGLang v0.5.20 + CANN 9.0.0 + torch_npu 2.10.0 + memfabric_hybrid 1.1.4"
+  },
+  "exp1a_tpot_and_hold": {
+    "no_writeback": {
+      "tpot_mean_ms": 4.1904,
+      "tpot_p50_ms": 4.1040,
+      "tpot_p99_ms": 4.6993,
+      "tpot_max_ms": 5.1795,
+      "boundary_tpot_ms": 4.1100,
+      "eos_hbm_hold_ms_512": 0.0075,
+      "eos_hbm_hold_ms_2048": 0.0075,
+      "eos_hbm_hold_ms_4096": 0.0075
+    },
+    "sync_compute_stream": {
+      "tpot_mean_ms": 4.4165,
+      "tpot_p50_ms": 3.9168,
+      "tpot_p99_ms": 4.5752,
+      "tpot_max_ms": 126.5966,
+      "boundary_tpot_ms": 67.0846
+    },
+    "naive_noncontig_async": {
+      "tpot_mean_ms": 4.6761,
+      "tpot_p50_ms": 3.9248,
+      "tpot_p99_ms": 4.3773,
+      "tpot_max_ms": 101.5098,
+      "boundary_tpot_ms": 99.2409
+    },
+    "post_decode_hold_flush": {
+      "tpot_mean_ms": 4.1904,
+      "tpot_p50_ms": 4.1040,
+      "tpot_p99_ms": 4.6993,
+      "eos_hbm_hold_ms_512": 18.8688,
+      "eos_hbm_hold_ms_2048": 78.2906,
+      "eos_hbm_hold_ms_4096": 151.6091
+    },
+    "proposed_async_micro_flush": {
+      "tpot_mean_ms": 3.9455,
+      "tpot_p50_ms": 3.9184,
+      "tpot_p99_ms": 4.2724,
+      "tpot_max_ms": 5.2890,
+      "boundary_tpot_ms": 4.0770,
+      "eos_hbm_hold_ms_512": 0.0859,
+      "eos_hbm_hold_ms_2048": 0.0859,
+      "eos_hbm_hold_ms_4096": 0.0859
+    }
+  },
+  "exp1a_granularity_sdma": [
+    {"tokens": 1, "payload_kb": 64, "bw_gbps": 3.78, "total_4k_ms": 71.08},
+    {"tokens": 4, "payload_kb": 256, "bw_gbps": 15.04, "total_4k_ms": 17.85},
+    {"tokens": 8, "payload_kb": 512, "bw_gbps": 29.76, "total_4k_ms": 9.02},
+    {"tokens": 16, "payload_kb": 1024, "bw_gbps": 41.61, "total_4k_ms": 6.45},
+    {"tokens": 32, "payload_kb": 2048, "bw_gbps": 42.33, "total_4k_ms": 6.34},
+    {"tokens": 64, "payload_kb": 4096, "bw_gbps": 41.97, "total_4k_ms": 6.40},
+    {"tokens": 128, "payload_kb": 8192, "bw_gbps": 41.82, "total_4k_ms": 6.42},
+    {"tokens": 512, "payload_kb": 32768, "bw_gbps": 41.62, "total_4k_ms": 6.45}
+  ],
+  "exp1b_crossnode_hccl": {
+    "scaling": [
+      {"payload_mb": 0.0625, "tokens_equiv": 1, "median_ms": 0.194, "bw_gbps": 0.34},
+      {"payload_mb": 1.0, "tokens_equiv": 16, "median_ms": 0.208, "bw_gbps": 5.04},
+      {"payload_mb": 4.0, "tokens_equiv": 64, "median_ms": 0.216, "bw_gbps": 19.38},
+      {"payload_mb": 8.0, "tokens_equiv": 128, "median_ms": 0.254, "bw_gbps": 32.98},
+      {"payload_mb": 64.0, "tokens_equiv": 1024, "median_ms": 0.743, "bw_gbps": 90.32},
+      {"payload_mb": 256.0, "tokens_equiv": 4096, "median_ms": 2.419, "bw_gbps": 110.99}
+    ],
+    "contention_256mb": {
+      "unidirectional_p2d_ms": 2.428,
+      "bidirectional_p2d_plus_d2p_ms": 2.862,
+      "proposed_p2d_plus_d_local_microflush_ms": 2.532
+    }
+  }
+}
