@@ -119,9 +119,10 @@ async def replay_trajectory(
     traj: dict,
     max_turns: int,
     inter_turn_sleep_s: float,
-    sem: asyncio.Semaphore,
+    sem: asyncio.Semaphore | None,
 ) -> dict:
-    # Unique session prefix marker ensures distinct sessions do not spuriously collide
+    # Pre-tokenize init prompt and ALL tool observations before timed loop so tight-loop
+    # inter-turn dispatch achieves true <1 ms gap (no tokenizer CPU jitter between turns!)
     init_ids = tokenizer.encode(
         f"[session:{run_uid}:{traj_idx}]\n" + traj["init_prompt_text"],
         add_special_tokens=False,
@@ -129,20 +130,40 @@ async def replay_trajectory(
     if len(init_ids) > 1536:
         init_ids = init_ids[:1536]
 
+    turns = traj["turns"][:max_turns]
+    pretok_obs: list[list[int]] = []
+    for t_cfg in turns:
+        obs_text = t_cfg.get("tool_obs_text") or ""
+        obs_ids = tokenizer.encode("\n" + obs_text + "\n", add_special_tokens=False) if obs_text else []
+        if len(obs_ids) > 480:
+            obs_ids = obs_ids[:480]
+        pretok_obs.append(obs_ids)
+
     extra_key = f"{run_uid}-traj-{traj_idx}"
     history_ids = list(init_ids)
-    turns = traj["turns"][:max_turns]
     records = []
     prev_decode_len = 0
     prev_prompt_len = 0
     new_obs_len = 0
+    prev_end_ts = None
 
     for t_i, t_cfg in enumerate(turns):
         target_dec = int(t_cfg["target_decode_tokens"])
-        async with sem:
+        inter_turn_gap_ms = 0.0
+        if sem is not None:
+            async with sem:
+                if prev_end_ts is not None:
+                    inter_turn_gap_ms = (time.perf_counter() - prev_end_ts) * 1000.0
+                res = await send_streaming_generate(
+                    session, router_url, history_ids, target_dec, extra_key
+                )
+        else:
+            if prev_end_ts is not None:
+                inter_turn_gap_ms = (time.perf_counter() - prev_end_ts) * 1000.0
             res = await send_streaming_generate(
                 session, router_url, history_ids, target_dec, extra_key
             )
+        prev_end_ts = time.perf_counter()
 
         out_ids = res["output_ids"]
         if out_ids is None:
@@ -153,12 +174,12 @@ async def replay_trajectory(
                 out_ids = out_ids + [1500 + ((t_i * 31 + k) % 10000) for k in range(target_dec - len(out_ids))]
 
         reusable_history_tokens = prev_prompt_len + prev_decode_len if t_i > 0 else 0
-        # Extra reusable tokens generated on D (plus previous prompt unaligned seam) beyond Turn t-1's prompt
         rec = {
             "traj_idx": traj_idx,
             "split": traj["split"],
             "repo": traj["repo"],
             "turn": t_i + 1,
+            "actual_inter_turn_ms": round(inter_turn_gap_ms, 2),
             "prompt_tokens": res["prompt_tokens"],
             "reusable_history_tokens": reusable_history_tokens,
             "new_tool_obs_tokens": new_obs_len,
@@ -177,10 +198,7 @@ async def replay_trajectory(
         prev_decode_len = len(out_ids)
 
         if t_i + 1 < len(turns):
-            obs_text = t_cfg.get("tool_obs_text") or ""
-            obs_ids = tokenizer.encode("\n" + obs_text + "\n", add_special_tokens=False) if obs_text else []
-            if len(obs_ids) > 480:
-                obs_ids = obs_ids[:480]
+            obs_ids = pretok_obs[t_i]
             new_obs_len = len(obs_ids)
             history_ids = history_ids + list(out_ids) + obs_ids
             if inter_turn_sleep_s > 0:
@@ -256,7 +274,7 @@ async def main_async(args):
             )
         await asyncio.sleep(0.3)
 
-        sem = asyncio.Semaphore(args.concurrency)
+        sem = None if args.concurrency >= len(trajs) else asyncio.Semaphore(args.concurrency)
         t0 = time.perf_counter()
         sessions_out = await asyncio.gather(
             *[

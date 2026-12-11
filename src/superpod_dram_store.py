@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-SuperPOD Cross-Node In-Memory DRAM KV Pool + SGLang HiCacheStorage Dynamic Backend (v2)
-Iteration 2 Upgrades:
-  - Pipelined Single-RTT OP_BATCH_GET: fetches all hit sub-pages in one cross-node TCP burst
-    instead of N sequential OP_GET round-trips (critical when page_size=16).
-  - Two-Phase Optimistic Pre-Publish (FLUSHING -> READY) with per-key readiness barrier.
-  - Detailed RPC call-count & latency telemetry for server-side profiling.
+SuperPOD Cross-Node In-Memory DRAM KV Pool + SGLang HiCacheStorage Dynamic Backend (v3)
+Iteration 3 Upgrades:
+  - Zero-copy vectored scatter-gather TCP I/O (socket.sendmsg) for both OP_BATCH_SET and OP_BATCH_GET:
+    eliminates .tobytes() and b"".join() double-copies on both Decode writer and DRAM pool reader.
+  - Pipelined Single-RTT OP_BATCH_GET + Two-Phase Optimistic Pre-Publish (FLUSHING -> READY).
+  - Server-side & client-side throughput/latency telemetry.
 """
 from __future__ import annotations
 
@@ -65,6 +65,34 @@ def _recv_into_view(sock: socket.socket, mv: memoryview, n: int) -> None:
         if r == 0:
             raise ConnectionError("Socket closed while reading tensor payload")
         got += r
+
+
+def _sendmsg_all(sock: socket.socket, buffers: list[bytes | memoryview]) -> None:
+    """Zero-copy vectored write over TCP socket using POSIX sendmsg (writev semantics)."""
+    idx = 0
+    off = 0
+    n_bufs = len(buffers)
+    while idx < n_bufs:
+        # Cap iovec slice well below Linux IOV_MAX (1024)
+        chunk = []
+        first = buffers[idx]
+        chunk.append(first[off:] if off else first)
+        end_idx = min(n_bufs, idx + 256)
+        for j in range(idx + 1, end_idx):
+            chunk.append(buffers[j])
+        sent = sock.sendmsg(chunk)
+        if sent <= 0:
+            raise ConnectionError("Socket sendmsg returned 0")
+        rem = sent
+        while rem > 0 and idx < n_bufs:
+            cur_len = len(buffers[idx]) - off
+            if rem >= cur_len:
+                rem -= cur_len
+                idx += 1
+                off = 0
+            else:
+                off += rem
+                rem = 0
 
 
 class DramKVPoolState:
@@ -190,10 +218,9 @@ class DramKVPoolState:
 class DramPoolTCPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        # Enlarge socket buffers for high-throughput cross-node KV burst streaming
         try:
-            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
         except OSError:
             pass
 
@@ -235,23 +262,20 @@ class DramPoolTCPHandler(socketserver.BaseRequestHandler):
                     if data is None:
                         self.request.sendall(struct.pack("!B I", 0, 0))
                     else:
-                        self.request.sendall(struct.pack("!B I", 1, len(data)) + data)
+                        _sendmsg_all(self.request, [struct.pack("!B I", 1, len(data)), data])
 
                 elif op == OP_BATCH_GET:
                     keys = key_bytes.decode("utf-8").split("\n") if key_bytes else []
                     vals = state.batch_get(keys)
-                    # Single vectored response: [uint32 count] + per-item [uint8 found, uint32 len] + concatenated payloads
                     hdr_parts = [struct.pack("!I", len(vals))]
-                    payload_parts = []
+                    iovecs: list[bytes | memoryview] = []
                     for d in vals:
                         if d is None:
                             hdr_parts.append(struct.pack("!B I", 0, 0))
                         else:
                             hdr_parts.append(struct.pack("!B I", 1, len(d)))
-                            payload_parts.append(d)
-                    self.request.sendall(b"".join(hdr_parts))
-                    for d in payload_parts:
-                        self.request.sendall(d)
+                            iovecs.append(d)
+                    _sendmsg_all(self.request, [b"".join(hdr_parts), *iovecs])
 
                 elif op == OP_CLEAR:
                     state.clear()
@@ -276,7 +300,7 @@ class ThreadedDramServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class SuperPodDramStore(HiCacheStorage):
-    """SGLang HiCacheStorage backed by Cross-Node In-Memory DRAM Pool (v2 with pipelined OP_BATCH_GET)."""
+    """SGLang HiCacheStorage backed by Cross-Node In-Memory DRAM Pool (v3 zero-copy vectored I/O)."""
 
     def __init__(self, storage_config: HiCacheStorageConfig, kwargs: Optional[dict] = None):
         extra = storage_config.extra_config or {}
@@ -294,7 +318,7 @@ class SuperPodDramStore(HiCacheStorage):
 
         self._tls = threading.local()
         logger.info(
-            f"[SuperPodDramStore v2] target={self.server_host}:{self.server_port}, "
+            f"[SuperPodDramStore v3] target={self.server_host}:{self.server_port}, "
             f"suffix={self.config_suffix}, prepublish={self.enable_prepublish}, batch_get={self.enable_batch_get}"
         )
 
@@ -307,8 +331,8 @@ class SuperPodDramStore(HiCacheStorage):
             sock = socket.create_connection((self.server_host, self.server_port), timeout=15.0)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
             except OSError:
                 pass
             self._tls.sock = sock
@@ -330,7 +354,7 @@ class SuperPodDramStore(HiCacheStorage):
         for _ in range(2):
             try:
                 sock = self._get_sock()
-                sock.sendall(HDR_STRUCT.pack(OP_PREPUBLISH, len(payload), 0) + payload)
+                _sendmsg_all(sock, [HDR_STRUCT.pack(OP_PREPUBLISH, len(payload), 0), payload])
                 _ = _recv_exact(sock, 1)
                 return True
             except OSError:
@@ -358,19 +382,22 @@ class SuperPodDramStore(HiCacheStorage):
         if not keys or values is None:
             return True
         meta = []
-        chunks = []
+        views: list[bytes | memoryview] = []
+        keepalive = []
         total_len = 0
         for k, v in zip(keys, values):
-            raw = v.contiguous().view(dtype=torch.uint8).numpy().tobytes()
-            meta.append([self._suffixed(k), len(raw)])
-            chunks.append(raw)
-            total_len += len(raw)
+            t_u8 = v.contiguous().view(dtype=torch.uint8)
+            keepalive.append(t_u8)
+            mv = memoryview(t_u8.numpy()).cast("B")
+            meta.append([self._suffixed(k), mv.nbytes])
+            views.append(mv)
+            total_len += mv.nbytes
         meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
-        payload = b"".join(chunks)
+        hdr = HDR_STRUCT.pack(OP_BATCH_SET, len(meta_bytes), total_len)
         for _ in range(2):
             try:
                 sock = self._get_sock()
-                sock.sendall(HDR_STRUCT.pack(OP_BATCH_SET, len(meta_bytes), total_len) + meta_bytes + payload)
+                _sendmsg_all(sock, [hdr, meta_bytes, *views])
                 _ = _recv_exact(sock, 1)
                 return True
             except OSError:
@@ -384,11 +411,11 @@ class SuperPodDramStore(HiCacheStorage):
             logger.error(f"Size mismatch: got {dlen}, expected {expected}")
             return None
         if target_location.is_contiguous():
-            mv = memoryview(target_location.view(torch.uint8).numpy())
+            mv = memoryview(target_location.view(torch.uint8).numpy()).cast("B")
             _recv_into_view(sock, mv, dlen)
             return target_location
         flat_u8 = torch.empty(dlen, dtype=torch.uint8)
-        _recv_into_view(sock, memoryview(flat_u8.numpy()), dlen)
+        _recv_into_view(sock, memoryview(flat_u8.numpy()).cast("B"), dlen)
         target_location.copy_(flat_u8.view(target_location.dtype).reshape(target_location.shape))
         return target_location
 
@@ -404,7 +431,7 @@ class SuperPodDramStore(HiCacheStorage):
         for _ in range(2):
             try:
                 sock = self._get_sock()
-                sock.sendall(HDR_STRUCT.pack(OP_GET, len(kbytes), 0) + kbytes)
+                _sendmsg_all(sock, [HDR_STRUCT.pack(OP_GET, len(kbytes), 0), kbytes])
                 found, dlen = struct.unpack("!B I", _recv_exact(sock, 5))
                 if not found:
                     return None
@@ -425,12 +452,11 @@ class SuperPodDramStore(HiCacheStorage):
         if not self.enable_batch_get or len(keys) == 1:
             return [self.get(k, loc) for k, loc in zip(keys, locs)]
 
-        # Pipelined Single-RTT OP_BATCH_GET
         kpayload = "\n".join(self._suffixed(k) for k in keys).encode("utf-8")
         for _ in range(2):
             try:
                 sock = self._get_sock()
-                sock.sendall(HDR_STRUCT.pack(OP_BATCH_GET, len(kpayload), 0) + kpayload)
+                _sendmsg_all(sock, [HDR_STRUCT.pack(OP_BATCH_GET, len(kpayload), 0), kpayload])
                 cnt = struct.unpack("!I", _recv_exact(sock, 4))[0]
                 meta_raw = _recv_exact(sock, cnt * 5)
                 entries = [struct.unpack_from("!B I", meta_raw, i * 5) for i in range(cnt)]
@@ -461,7 +487,7 @@ class SuperPodDramStore(HiCacheStorage):
         for _ in range(2):
             try:
                 sock = self._get_sock()
-                sock.sendall(HDR_STRUCT.pack(op, len(payload), 0) + payload)
+                _sendmsg_all(sock, [HDR_STRUCT.pack(op, len(payload), 0), payload])
                 raw = _recv_exact(sock, 4)
                 return struct.unpack("!I", raw)[0]
             except OSError:
@@ -504,5 +530,5 @@ if __name__ == "__main__":
     elif args.serve:
         srv = ThreadedDramServer((args.host, args.port), DramPoolTCPHandler)
         srv.pool_state = DramKVPoolState(async_event_lag_ms=args.async_lag_ms)
-        print(f"[SuperPodDramServer v2] Listening on {args.host}:{args.port} (lag={args.async_lag_ms}ms)", flush=True)
+        print(f"[SuperPodDramServer v3] Listening on {args.host}:{args.port} (lag={args.async_lag_ms}ms)", flush=True)
         srv.serve_forever()

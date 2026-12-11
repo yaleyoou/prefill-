@@ -188,7 +188,7 @@ docker logs exp-dram-pool32; exit 1"""
         f"--host {NODE_P_IP} --port 18000 --tp-size 2 --device npu --attention-backend ascend --dtype bfloat16 "
         f"--page-size {args.page_size} --context-length 16384 --mem-fraction-static 0.70 --max-running-requests 32 "
         f"--disable-cuda-graph --enable-cache-report --enable-metrics --trust-remote-code "
-        f"--enable-hierarchical-cache --hicache-ratio 1.5 --hicache-mem-layout page_first_direct --hicache-io-backend direct "
+        f"--enable-hierarchical-cache --hicache-ratio 1.5 --hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
         f"--hicache-write-policy write_through --hicache-storage-backend dynamic --hicache-storage-prefetch-policy wait_complete "
         f"--hicache-storage-backend-extra-config '{extra_cfg_json}' > /exp/logs/prefill_{args.label}.log 2>&1"
     )
@@ -225,12 +225,14 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
     if args.decode_offload:
         decode_offload_args = (
             f"--disaggregation-decode-enable-offload-kvcache "
-            f"--hicache-mem-layout page_first_direct --hicache-io-backend direct "
+            f"--hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
             f"--hicache-storage-backend dynamic "
             f"--hicache-storage-backend-extra-config '{extra_cfg_json}' "
         )
     graph_args = (
-        "--cuda-graph-max-bs 16" if args.enable_npu_graph_decode else "--disable-cuda-graph"
+        "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 4 6 8 12 16"
+        if args.enable_npu_graph_decode
+        else "--disable-cuda-graph"
     )
     decode_inner = (
         "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING; "
@@ -371,6 +373,7 @@ if __name__ == "__main__":
     ap.add_argument("--enable-subpage-tail", action="store_true")
     ap.add_argument("--enable-batch-get", action="store_true")
     ap.add_argument("--enable-npu-graph-decode", action="store_true")
+    ap.add_argument("--io-backend", type=str, default="direct", choices=["direct", "kernel_ascend"])
     ap.add_argument("--async-lag-ms", type=float, default=120.0)
     ap.add_argument("--num-trajectories", type=int, default=6)
     ap.add_argument("--max-turns", type=int, default=8)
