@@ -232,7 +232,18 @@ async def main_async(args):
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
     bench = json.loads(open(args.dataset_path, encoding="utf-8").read())
-    trajs = bench["trajectories"][: args.num_trajectories]
+    all_trajs = bench["trajectories"]
+    # Round-robin across splits (claudecode, openhands, sweagent) so any subset is balanced
+    by_sp = {}
+    for tr in all_trajs:
+        by_sp.setdefault(tr["split"], []).append(tr)
+    ordered = []
+    max_len = max((len(v) for v in by_sp.values()), default=0)
+    for k in range(max_len):
+        for sp in sorted(by_sp.keys()):
+            if k < len(by_sp[sp]):
+                ordered.append(by_sp[sp][k])
+    trajs = ordered[: args.num_trajectories]
     run_uid = f"{args.label}-{uuid.uuid4().hex[:6]}"
 
     timeout = aiohttp.ClientTimeout(total=900)
