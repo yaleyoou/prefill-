@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-SuperPOD Cross-Node In-Memory DRAM KV Pool + SGLang HiCacheStorage Dynamic Backend (v1)
-Iteration 1 Baseline:
-  - D-local Host DRAM retention daemon (runs on Decode node, pulled cross-node by Prefill)
-  - Batched write (OP_BATCH_SET) with configurable async PutEnd directory lag (models Mooncake/Dynamo ZMQ event bus)
-  - Serial per-page OP_GET in batch_get (Iteration 1 baseline; upgraded to pipelined OP_BATCH_GET in Iteration 2)
-  - Built-in RPC latency & hit/miss telemetry for quantitative bottleneck profiling.
+SuperPOD Cross-Node In-Memory DRAM KV Pool + SGLang HiCacheStorage Dynamic Backend (v2)
+Iteration 2 Upgrades:
+  - Pipelined Single-RTT OP_BATCH_GET: fetches all hit sub-pages in one cross-node TCP burst
+    instead of N sequential OP_GET round-trips (critical when page_size=16).
+  - Two-Phase Optimistic Pre-Publish (FLUSHING -> READY) with per-key readiness barrier.
+  - Detailed RPC call-count & latency telemetry for server-side profiling.
 """
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ OP_GET = 5
 OP_CLEAR = 6
 OP_STATS = 7
 OP_BATCH_SET = 8
+OP_BATCH_GET = 9
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -77,11 +78,12 @@ class DramKVPoolState:
             "set_calls": 0,
             "set_pages": 0,
             "set_bytes": 0,
-            "get_calls": 0,
+            "get_rpc_calls": 0,
+            "batch_get_rpc_calls": 0,
             "get_pages": 0,
             "get_bytes": 0,
             "get_misses": 0,
-            "get_total_ms": 0.0,
+            "get_server_total_ms": 0.0,
             "exists_calls": 0,
             "prepublish_pages": 0,
             "prepublish_rescued_exists": 0,
@@ -133,16 +135,13 @@ class DramKVPoolState:
                     break
             return hits
 
-    def get(self, key: str, wait_timeout: float = 3.0) -> Optional[bytes]:
-        t0 = time.perf_counter()
+    def _get_one_unlocked_wait(self, key: str, wait_timeout: float = 3.0) -> Optional[bytes]:
         ev = None
         with self.lock:
-            self.stats["get_calls"] += 1
             data = self.store.get(key)
             if data is not None:
                 self.stats["get_pages"] += 1
                 self.stats["get_bytes"] += len(data)
-                self.stats["get_total_ms"] += (time.perf_counter() - t0) * 1000.0
                 return data
             ev = self.flushing.get(key)
         if ev is not None:
@@ -154,11 +153,28 @@ class DramKVPoolState:
                 if data is not None:
                     self.stats["get_pages"] += 1
                     self.stats["get_bytes"] += len(data)
-                    self.stats["get_total_ms"] += (time.perf_counter() - t0) * 1000.0
                     return data
         with self.lock:
             self.stats["get_misses"] += 1
         return None
+
+    def get(self, key: str, wait_timeout: float = 3.0) -> Optional[bytes]:
+        t0 = time.perf_counter()
+        with self.lock:
+            self.stats["get_rpc_calls"] += 1
+        data = self._get_one_unlocked_wait(key, wait_timeout=wait_timeout)
+        with self.lock:
+            self.stats["get_server_total_ms"] += (time.perf_counter() - t0) * 1000.0
+        return data
+
+    def batch_get(self, keys: list[str], wait_timeout: float = 3.0) -> list[Optional[bytes]]:
+        t0 = time.perf_counter()
+        with self.lock:
+            self.stats["batch_get_rpc_calls"] += 1
+        out = [self._get_one_unlocked_wait(k, wait_timeout=wait_timeout) for k in keys]
+        with self.lock:
+            self.stats["get_server_total_ms"] += (time.perf_counter() - t0) * 1000.0
+        return out
 
     def clear(self) -> None:
         with self.lock:
@@ -174,6 +190,13 @@ class DramKVPoolState:
 class DramPoolTCPHandler(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Enlarge socket buffers for high-throughput cross-node KV burst streaming
+        try:
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+
         state: DramKVPoolState = self.server.pool_state
         try:
             while True:
@@ -214,6 +237,22 @@ class DramPoolTCPHandler(socketserver.BaseRequestHandler):
                     else:
                         self.request.sendall(struct.pack("!B I", 1, len(data)) + data)
 
+                elif op == OP_BATCH_GET:
+                    keys = key_bytes.decode("utf-8").split("\n") if key_bytes else []
+                    vals = state.batch_get(keys)
+                    # Single vectored response: [uint32 count] + per-item [uint8 found, uint32 len] + concatenated payloads
+                    hdr_parts = [struct.pack("!I", len(vals))]
+                    payload_parts = []
+                    for d in vals:
+                        if d is None:
+                            hdr_parts.append(struct.pack("!B I", 0, 0))
+                        else:
+                            hdr_parts.append(struct.pack("!B I", 1, len(d)))
+                            payload_parts.append(d)
+                    self.request.sendall(b"".join(hdr_parts))
+                    for d in payload_parts:
+                        self.request.sendall(d)
+
                 elif op == OP_CLEAR:
                     state.clear()
                     self.request.sendall(b"\x01")
@@ -237,13 +276,14 @@ class ThreadedDramServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class SuperPodDramStore(HiCacheStorage):
-    """SGLang HiCacheStorage implementation backed by Cross-Node In-Memory DRAM Pool."""
+    """SGLang HiCacheStorage backed by Cross-Node In-Memory DRAM Pool (v2 with pipelined OP_BATCH_GET)."""
 
     def __init__(self, storage_config: HiCacheStorageConfig, kwargs: Optional[dict] = None):
         extra = storage_config.extra_config or {}
         self.server_host = extra.get("server_host", "127.0.0.1")
         self.server_port = int(extra.get("server_port", 25880))
         self.enable_prepublish = bool(extra.get("enable_prepublish", False))
+        self.enable_batch_get = bool(extra.get("enable_batch_get", True))
 
         model_name = "-".join(storage_config.model_name.split("/")) if storage_config.model_name else "model"
         self.config_suffix = f"_{model_name}"
@@ -254,8 +294,8 @@ class SuperPodDramStore(HiCacheStorage):
 
         self._tls = threading.local()
         logger.info(
-            f"[SuperPodDramStore v1] target={self.server_host}:{self.server_port}, "
-            f"suffix={self.config_suffix}, enable_prepublish={self.enable_prepublish}"
+            f"[SuperPodDramStore v2] target={self.server_host}:{self.server_port}, "
+            f"suffix={self.config_suffix}, prepublish={self.enable_prepublish}, batch_get={self.enable_batch_get}"
         )
 
     def _suffixed(self, key: str) -> str:
@@ -266,6 +306,11 @@ class SuperPodDramStore(HiCacheStorage):
         if sock is None:
             sock = socket.create_connection((self.server_host, self.server_port), timeout=15.0)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            except OSError:
+                pass
             self._tls.sock = sock
         return sock
 
@@ -332,6 +377,21 @@ class SuperPodDramStore(HiCacheStorage):
                 self._reset_sock()
         return False
 
+    def _recv_tensor_from_sock(self, sock: socket.socket, dlen: int, target_location: torch.Tensor) -> torch.Tensor | None:
+        expected = target_location.numel() * target_location.element_size()
+        if dlen != expected:
+            _ = _recv_exact(sock, dlen)
+            logger.error(f"Size mismatch: got {dlen}, expected {expected}")
+            return None
+        if target_location.is_contiguous():
+            mv = memoryview(target_location.view(torch.uint8).numpy())
+            _recv_into_view(sock, mv, dlen)
+            return target_location
+        flat_u8 = torch.empty(dlen, dtype=torch.uint8)
+        _recv_into_view(sock, memoryview(flat_u8.numpy()), dlen)
+        target_location.copy_(flat_u8.view(target_location.dtype).reshape(target_location.shape))
+        return target_location
+
     def get(
         self,
         key: str,
@@ -341,28 +401,14 @@ class SuperPodDramStore(HiCacheStorage):
         if target_location is None:
             return None
         kbytes = self._suffixed(key).encode("utf-8")
-        expected = target_location.numel() * target_location.element_size()
         for _ in range(2):
             try:
                 sock = self._get_sock()
                 sock.sendall(HDR_STRUCT.pack(OP_GET, len(kbytes), 0) + kbytes)
-                resp_hdr = _recv_exact(sock, 5)
-                found, dlen = struct.unpack("!B I", resp_hdr)
+                found, dlen = struct.unpack("!B I", _recv_exact(sock, 5))
                 if not found:
                     return None
-                if dlen != expected:
-                    _ = _recv_exact(sock, dlen)
-                    logger.error(f"Size mismatch for {key}: got {dlen}, expected {expected}")
-                    return None
-                if target_location.is_contiguous():
-                    mv = memoryview(target_location.view(torch.uint8).numpy())
-                    _recv_into_view(sock, mv, dlen)
-                    return target_location
-                else:
-                    flat_u8 = torch.empty(dlen, dtype=torch.uint8)
-                    _recv_into_view(sock, memoryview(flat_u8.numpy()), dlen)
-                    target_location.copy_(flat_u8.view(target_location.dtype).reshape(target_location.shape))
-                    return target_location
+                return self._recv_tensor_from_sock(sock, dlen, target_location)
             except OSError:
                 self._reset_sock()
         return None
@@ -373,10 +419,34 @@ class SuperPodDramStore(HiCacheStorage):
         target_locations: Optional[Any] = None,
         target_sizes: Optional[Any] = None,
     ) -> List[torch.Tensor | None]:
-        return [
-            self.get(k, loc)
-            for k, loc in zip(keys, target_locations or [None] * len(keys))
-        ]
+        if not keys:
+            return []
+        locs = target_locations or [None] * len(keys)
+        if not self.enable_batch_get or len(keys) == 1:
+            return [self.get(k, loc) for k, loc in zip(keys, locs)]
+
+        # Pipelined Single-RTT OP_BATCH_GET
+        kpayload = "\n".join(self._suffixed(k) for k in keys).encode("utf-8")
+        for _ in range(2):
+            try:
+                sock = self._get_sock()
+                sock.sendall(HDR_STRUCT.pack(OP_BATCH_GET, len(kpayload), 0) + kpayload)
+                cnt = struct.unpack("!I", _recv_exact(sock, 4))[0]
+                meta_raw = _recv_exact(sock, cnt * 5)
+                entries = [struct.unpack_from("!B I", meta_raw, i * 5) for i in range(cnt)]
+                results: List[torch.Tensor | None] = []
+                for (found, dlen), loc in zip(entries, locs):
+                    if not found:
+                        results.append(None)
+                    elif loc is None:
+                        _ = _recv_exact(sock, dlen)
+                        results.append(None)
+                    else:
+                        results.append(self._recv_tensor_from_sock(sock, dlen, loc))
+                return results
+            except OSError:
+                self._reset_sock()
+        return [None] * len(keys)
 
     def exists(self, key: str) -> bool:
         return self.batch_exists([key]) == 1
@@ -434,5 +504,5 @@ if __name__ == "__main__":
     elif args.serve:
         srv = ThreadedDramServer((args.host, args.port), DramPoolTCPHandler)
         srv.pool_state = DramKVPoolState(async_event_lag_ms=args.async_lag_ms)
-        print(f"[SuperPodDramServer v1] Listening on {args.host}:{args.port} (lag={args.async_lag_ms}ms)", flush=True)
+        print(f"[SuperPodDramServer v2] Listening on {args.host}:{args.port} (lag={args.async_lag_ms}ms)", flush=True)
         srv.serve_forever()

@@ -58,12 +58,12 @@ def ensure_model_and_sync():
     ]
     remote(
         NODE_D_SUFFIX,
-        sudo_wrap(f"mkdir -p {REMOTE_D_DIR}/logs {REMOTE_D_DIR}/results && chmod -R a+rwX {REMOTE_D_DIR}"),
+        sudo_wrap(f"mkdir -p {REMOTE_D_DIR}/logs {REMOTE_D_DIR}/results {REMOTE_D_DIR}/acl_cache && chmod -R a+rwX {REMOTE_D_DIR}"),
         30,
     )
     remote(
         NODE_P_SUFFIX,
-        sudo_wrap(f"mkdir -p {REMOTE_P_DIR}/logs {REMOTE_P_DIR}/results {REMOTE_P_DIR}/models/Qwen2.5-7B-Instruct"),
+        sudo_wrap(f"mkdir -p {REMOTE_P_DIR}/logs {REMOTE_P_DIR}/results {REMOTE_P_DIR}/acl_cache {REMOTE_P_DIR}/models/Qwen2.5-7B-Instruct"),
         30,
     )
 
@@ -178,7 +178,8 @@ docker logs exp-dram-pool32; exit 1"""
     prefill_inner = (
         "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING; "
         "set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh; set -u; "
-        f"export PYTHONPATH=/exp:${{PYTHONPATH:-}} PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGLANG_SET_CPU_AFFINITY=1 STREAMS_PER_DEVICE=32 "
+        "export PYTHONPATH=/exp:${PYTHONPATH:-} PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGLANG_SET_CPU_AFFINITY=1 STREAMS_PER_DEVICE=32 "
+        "TASK_QUEUE_ENABLE=1 ACL_OP_COMPILER_CACHE_MODE=enable ACL_OP_COMPILER_CACHE_DIR=/exp/acl_cache "
         f"ASCEND_MF_STORE_URL=tcp://{NODE_P_IP}:24717 SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600 TRANSFORMERS_VERBOSITY=error "
         f"HCCL_SOCKET_IFNAME=bond4 GLOO_SOCKET_IFNAME=bond4 HCCL_IF_IP={NODE_P_IP} SGLANG_HOST_IP={NODE_P_IP} HCCL_IF_BASE_PORT=61200; "
         f"exec python3 -m sglang.launch_server "
@@ -234,7 +235,8 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
     decode_inner = (
         "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING; "
         "set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh; set -u; "
-        f"export PYTHONPATH=/exp:${{PYTHONPATH:-}} PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGLANG_SET_CPU_AFFINITY=1 STREAMS_PER_DEVICE=32 "
+        "export PYTHONPATH=/exp:${PYTHONPATH:-} PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGLANG_SET_CPU_AFFINITY=1 STREAMS_PER_DEVICE=32 "
+        "TASK_QUEUE_ENABLE=1 ACL_OP_COMPILER_CACHE_MODE=enable ACL_OP_COMPILER_CACHE_DIR=/exp/acl_cache "
         f"ASCEND_MF_STORE_URL=tcp://{NODE_P_IP}:24717 SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600 TRANSFORMERS_VERBOSITY=error "
         f"SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE={args.offload_stride} "
         f"HCCL_SOCKET_IFNAME=bond4 GLOO_SOCKET_IFNAME=bond4 HCCL_IF_IP={NODE_D_IP} SGLANG_HOST_IP={NODE_D_IP} HCCL_IF_BASE_PORT=61400; "
