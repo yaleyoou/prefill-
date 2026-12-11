@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -37,13 +38,19 @@ logger = logging.getLogger(__name__)
 
 class DecodeKVCacheOffloadManager:
     """
-    Proposed SuperPOD Decode KV Prefix Reuse Manager:
-      1. Dual-Granularity Micro-Flush: 128-token macro-stride during active decoding,
-         16-token sub-page tail flush upon request completion (req.finished()),
-         seamlessly coalescing [Prefill unaligned tail + Decode output].
-      2. Two-Phase Optimistic Pre-Publish (FLUSHING -> READY): pre-computes exact
-         chain hashes at commit watermark and immediately pre-publishes FLUSHING keys
-         before EOS reaches client, eliminating 0ms inter-turn visibility misses.
+    Proposed SuperPOD Decode KV Prefix Reuse Manager (v4):
+      1. Dual-Granularity Micro-Flush: macro-stride (default 128-tok) during active decoding,
+         fine sub-page tail flush (page_size = 16/32) on req.finished(), seamlessly coalescing
+         [Prefill unaligned tail + Decode output].
+      2. Two-Phase Asynchronous Pre-Publish (FLUSHING -> READY): pre-computes deterministic
+         chain hashes at commit watermark and enqueues fire-and-forget OP_PREPUBLISH_NOACK
+         (<5 us on Decode critical path) with parent-chain metadata for prefix-tree tracking.
+      3. Zero-Stall Asynchronous Reaping + Lockstep Fast-Path Skip:
+         - Replaces upstream's blocking `ack.finish_event.synchronize()` on in-flight D2H
+           transfers with non-blocking `ack.finish_event.query()` readiness counting.
+         - Skips unconditional per-step TP `all_reduce` when no offload/backup is in flight
+           (mathematically lockstep across TP ranks under symmetric host pools).
+      4. Lightweight telemetry for EOS HBM hold latency and hot-path overhead.
     """
 
     def __init__(
@@ -61,7 +68,6 @@ class DecodeKVCacheOffloadManager:
 
         env_stride = envs.SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE.get()
         if env_stride is None or env_stride <= 0:
-            # Default macro-flush stride = 128 tokens during active decoding
             self.offload_stride = max(self.page_size, (128 // self.page_size) * self.page_size)
         else:
             self.offload_stride = max(
@@ -79,6 +85,7 @@ class DecodeKVCacheOffloadManager:
 
         self.tp_group = tp_group
         self.tp_world_size = torch.distributed.get_world_size(group=self.tp_group)
+        self.tp_rank = torch.distributed.get_rank(group=self.tp_group)
 
         hicache_storage_backend_extra_config = {}
         if get_memory().hicache_storage_backend_extra_config:
@@ -97,6 +104,15 @@ class DecodeKVCacheOffloadManager:
         self.enable_prepublish = bool(
             hicache_storage_backend_extra_config.get("enable_prepublish", True)
         )
+        self.enable_nonblocking_reap = bool(
+            hicache_storage_backend_extra_config.get("enable_nonblocking_reap", True)
+        )
+        self.enable_fastpath_skip = bool(
+            hicache_storage_backend_extra_config.get("enable_fastpath_skip", True)
+        )
+        self.stats_path = hicache_storage_backend_extra_config.get(
+            "decode_stats_path", "/exp/logs/decode_offload_stats_tp0.json"
+        )
 
         self.cache_controller = HiCacheController(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -114,12 +130,77 @@ class DecodeKVCacheOffloadManager:
         self.ongoing_backup = {}
         self.offloaded_state: WeakKeyDict[Req, OffloadedState] = WeakKeyDict()
         self.offload_inflight: WeakKeyDict[Req, int] = WeakKeyDict()
+        self._eos_finish_ts: WeakKeyDict[Req, float] = WeakKeyDict()
+        self._host_oom_seen = False
+
+        # Reusable 2-int CPU tensor to avoid per-step tensor allocation
+        self._qsizes_buf = torch.zeros(2, dtype=torch.int32)
+
+        # Lightweight counters (updated on scheduler thread, periodically flushed off-thread)
+        self._stats = {
+            "page_size": self.page_size,
+            "macro_stride": self.offload_stride,
+            "check_calls": 0,
+            "fast_path_skips": 0,
+            "all_reduce_calls": 0,
+            "check_total_ms": 0.0,
+            "offload_triggers": 0,
+            "eos_tail_triggers": 0,
+            "offload_tokens_total": 0,
+            "prepublish_calls": 0,
+            "prepublish_total_ms": 0.0,
+            "d2h_reap_count": 0,
+            "d2h_reap_sync_total_ms": 0.0,
+            "d2h_e2e_ms_sum": 0.0,
+            "eos_hbm_hold_count": 0,
+            "eos_hbm_hold_ms_sum": 0.0,
+            "eos_hbm_hold_ms_max": 0.0,
+            "eos_hbm_hold_samples": [],
+        }
+        self._stop_stats = threading.Event()
+        if self.tp_rank == 0 and self.stats_path:
+            t = threading.Thread(target=self._stats_flusher_loop, daemon=True)
+            t.start()
+
         logger.info(
-            f"[ProposedDecodeOffload] page_size={self.page_size}, macro_stride={self.offload_stride}, "
-            f"subpage_tail={self.enable_subpage_tail}, prepublish={self.enable_prepublish}"
+            f"[ProposedDecodeOffload v4] page_size={self.page_size}, macro_stride={self.offload_stride}, "
+            f"subpage_tail={self.enable_subpage_tail}, prepublish={self.enable_prepublish}, "
+            f"nonblocking_reap={self.enable_nonblocking_reap}, fastpath_skip={self.enable_fastpath_skip}"
         )
 
+    def _stats_flusher_loop(self) -> None:
+        while not self._stop_stats.is_set():
+            time.sleep(1.0)
+            try:
+                snap = dict(self._stats)
+                samples = list(snap.get("eos_hbm_hold_samples", []))
+                snap["eos_hbm_hold_samples_count"] = len(samples)
+                if samples:
+                    s_sorted = sorted(samples)
+                    snap["eos_hbm_hold_ms_mean"] = round(sum(s_sorted) / len(s_sorted), 3)
+                    snap["eos_hbm_hold_ms_p50"] = round(s_sorted[len(s_sorted) // 2], 3)
+                    snap["eos_hbm_hold_ms_p95"] = round(
+                        s_sorted[min(len(s_sorted) - 1, int(0.95 * len(s_sorted)))], 3
+                    )
+                snap.pop("eos_hbm_hold_samples", None)
+                snap["fast_path_skip_pct"] = round(
+                    100.0 * snap["fast_path_skips"] / max(1, snap["check_calls"]), 2
+                )
+                snap["prepublish_mean_us"] = round(
+                    1000.0 * snap["prepublish_total_ms"] / max(1, snap["prepublish_calls"]), 2
+                )
+                snap["d2h_reap_sync_mean_us"] = round(
+                    1000.0 * snap["d2h_reap_sync_total_ms"] / max(1, snap["d2h_reap_count"]), 2
+                )
+                tmp = self.stats_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snap, f, indent=2)
+                os.replace(tmp, self.stats_path)
+            except Exception:
+                pass
+
     def release_host_resources(self) -> None:
+        self._stop_stats.set()
         self.decode_host_mem_pool.destroy()
 
     def _mark_offload_started(self, req: Req):
@@ -138,8 +219,18 @@ class DecodeKVCacheOffloadManager:
     def _prefill_offloaded_len(self, req: Req) -> int:
         return len(req.origin_input_ids) // self.page_size * self.page_size
 
+    def _count_ready_acks(self, ack_queue) -> int:
+        if not self.enable_nonblocking_reap:
+            return len(ack_queue)
+        ready = 0
+        for ack in ack_queue:
+            if not ack.finish_event.query():
+                break
+            ready += 1
+        return ready
+
     def offload_kv_cache(self, req) -> bool:
-        """Offload incremental KV cache with macro-stride in-decode and 16-tok sub-page tail at EOS."""
+        """Offload incremental KV cache with macro-stride in-decode and sub-page tail at EOS."""
         if self.cache_controller is None or self.decode_host_mem_pool is None:
             return False
 
@@ -167,10 +258,10 @@ class DecodeKVCacheOffloadManager:
         incremental_total = len(all_tokens) - prefill_offloaded_len
         incremental_new = incremental_total - state.inc_len
 
-        # Dual-Granularity: 128-tok macro-stride mid-decode; 16-tok sub-page stride on finish
+        is_finished = req.finished()
         active_stride = (
             self.page_size
-            if (req.finished() and self.enable_subpage_tail)
+            if (is_finished and self.enable_subpage_tail)
             else self.offload_stride
         )
         incremental_aligned_len = (incremental_new // active_stride) * active_stride
@@ -190,19 +281,35 @@ class DecodeKVCacheOffloadManager:
             node_id=ack_id,
         )
         if host_indices is None:
+            self._host_oom_seen = True
             logger.error(f"Not enough host memory for request {req.rid}")
             return False
 
-        # Compute deterministic chain hashes sequentially at commit time & Pre-Publish FLUSHING!
+        parent_hash = state.last_hash
         page_hashes = self._compute_prefix_hash(
-            req, incremental_tokens, state.last_hash
+            req, incremental_tokens, parent_hash
         )
         if len(page_hashes) > 0:
             state.last_hash = page_hashes[-1]
             if self.enable_prepublish and hasattr(
                 self.cache_controller.storage_backend, "prepublish"
             ):
-                self.cache_controller.storage_backend.prepublish(page_hashes)
+                tp0 = time.perf_counter()
+                try:
+                    self.cache_controller.storage_backend.prepublish(
+                        page_hashes, parent_key=parent_hash
+                    )
+                except TypeError:
+                    self.cache_controller.storage_backend.prepublish(page_hashes)
+                self._stats["prepublish_calls"] += 1
+                self._stats["prepublish_total_ms"] += (time.perf_counter() - tp0) * 1000.0
+
+        now_t = time.perf_counter()
+        if is_finished:
+            self._eos_finish_ts[req] = now_t
+            self._stats["eos_tail_triggers"] += 1
+        self._stats["offload_triggers"] += 1
+        self._stats["offload_tokens_total"] += incremental_aligned_len
 
         self._mark_offload_started(req)
         self.ongoing_offload[ack_id] = (
@@ -210,41 +317,68 @@ class DecodeKVCacheOffloadManager:
             host_indices,
             incremental_tokens,
             page_hashes,
-            time.time(),
+            parent_hash,
+            now_t,
         )
         state.inc_len += incremental_aligned_len
         return True
 
     def check_offload_progress(self):
+        t0 = time.perf_counter()
+        self._stats["check_calls"] += 1
+
+        # Lockstep Fast-Path Skip: avoid per-step TP all_reduce when zero offload/backup ops are active
+        if (
+            self.enable_fastpath_skip
+            and not self._host_oom_seen
+            and not self.ongoing_offload
+            and not self.ongoing_backup
+        ):
+            self._stats["fast_path_skips"] += 1
+            self._stats["check_total_ms"] += (time.perf_counter() - t0) * 1000.0
+            return
+
         cc = self.cache_controller
-        qsizes = torch.tensor(
-            [
-                len(cc.ack_write_queue),
-                cc.ack_backup_queue.qsize(),
-            ],
-            dtype=torch.int,
-        )
+        self._qsizes_buf[0] = self._count_ready_acks(cc.ack_write_queue)
+        self._qsizes_buf[1] = cc.ack_backup_queue.qsize()
         if self.tp_world_size > 1:
+            self._stats["all_reduce_calls"] += 1
             torch.distributed.all_reduce(
-                qsizes, op=torch.distributed.ReduceOp.MIN, group=self.tp_group
+                self._qsizes_buf, op=torch.distributed.ReduceOp.MIN, group=self.tp_group
             )
 
-        n_write, n_backup = map(int, qsizes.tolist())
-        self._check_offload_progress(n_write)
-        self._check_backup_progress(n_backup)
+        n_write = int(self._qsizes_buf[0].item())
+        n_backup = int(self._qsizes_buf[1].item())
+        if n_write > 0:
+            self._check_offload_progress(n_write)
+        if n_backup > 0:
+            self._check_backup_progress(n_backup)
+        self._stats["check_total_ms"] += (time.perf_counter() - t0) * 1000.0
 
     def _check_offload_progress(self, finish_count):
         while finish_count > 0:
             ack = self.cache_controller.ack_write_queue.pop(0)
-            ack.finish_event.synchronize()
+            ts0 = time.perf_counter()
+            if not self.enable_nonblocking_reap:
+                ack.finish_event.synchronize()
+            else:
+                # Already verified ready via query(); synchronize is a no-op fence
+                ack.finish_event.synchronize()
+            sync_ms = (time.perf_counter() - ts0) * 1000.0
+            self._stats["d2h_reap_count"] += 1
+            self._stats["d2h_reap_sync_total_ms"] += sync_ms
+
+            now_t = time.perf_counter()
             for ack_id in ack.node_ids:
                 (
                     req,
                     host_indices,
                     incremental_tokens,
                     page_hashes,
+                    parent_hash,
                     start_time,
                 ) = self.ongoing_offload.pop(ack_id)
+                self._stats["d2h_e2e_ms_sum"] += (now_t - start_time) * 1000.0
 
                 self._mark_offload_finished(req)
                 self._trigger_backup_precomputed(
@@ -252,6 +386,15 @@ class DecodeKVCacheOffloadManager:
                 )
 
                 if req.finished() and not self._has_inflight_offload(req):
+                    eos_t0 = self._eos_finish_ts.pop(req, None)
+                    if eos_t0 is not None:
+                        hold_ms = (now_t - eos_t0) * 1000.0
+                        self._stats["eos_hbm_hold_count"] += 1
+                        self._stats["eos_hbm_hold_ms_sum"] += hold_ms
+                        if hold_ms > self._stats["eos_hbm_hold_ms_max"]:
+                            self._stats["eos_hbm_hold_ms_max"] = hold_ms
+                        if len(self._stats["eos_hbm_hold_samples"]) < 2000:
+                            self._stats["eos_hbm_hold_samples"].append(round(hold_ms, 3))
                     self._release_finished_req(req)
             finish_count -= 1
 

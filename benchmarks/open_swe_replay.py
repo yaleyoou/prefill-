@@ -39,7 +39,7 @@ async def send_streaming_generate(
             "max_new_tokens": max_new_tokens,
             "ignore_eos": True,
         },
-        "return_logprob": True,
+        "return_logprob": False,
         "stream": True,
         "rid": f"swe-{uuid.uuid4().hex[:12]}",
     }
@@ -79,7 +79,11 @@ async def send_streaming_generate(
     completion_tokens = int(meta.get("completion_tokens", max_new_tokens))
 
     output_ids = None
-    if "output_token_logprobs" in meta and len(meta["output_token_logprobs"]) == completion_tokens:
+    if isinstance((last_obj or {}).get("output_ids"), list) and len(last_obj["output_ids"]) == completion_tokens:
+        output_ids = [int(x) for x in last_obj["output_ids"]]
+    elif isinstance(meta.get("output_ids"), list) and len(meta["output_ids"]) == completion_tokens:
+        output_ids = [int(x) for x in meta["output_ids"]]
+    elif "output_token_logprobs" in meta and len(meta["output_token_logprobs"]) == completion_tokens:
         output_ids = [int(item[1]) for item in meta["output_token_logprobs"]]
     elif delta_output_ids:
         if len(delta_output_ids[-1]) == completion_tokens:
@@ -106,6 +110,7 @@ async def send_streaming_generate(
         "tpot_ms": tpot_ms,
         "e2e_ms": e2e_ms,
         "output_ids": output_ids,
+        "exact_output_ids": output_ids is not None,
         "text": (last_obj or {}).get("text", ""),
     }
 
@@ -191,6 +196,7 @@ async def replay_trajectory(
             "ttft_ms": res["ttft_ms"],
             "tpot_ms": res["tpot_ms"],
             "e2e_ms": res["e2e_ms"],
+            "exact_output_ids": res["exact_output_ids"],
         }
         records.append(rec)
 
@@ -266,13 +272,38 @@ async def main_async(args):
 
     timeout = aiohttp.ClientTimeout(total=900)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        # Warmup Ascend CANN kernels & D2H offload paths across representative sequence lengths
-        for w_idx, (w_in, w_out) in enumerate([(256, 140), (768, 32), (1536, 32)]):
-            w_tokens = [2000 + ((w_idx * 997 + k) % 20000) for k in range(w_in)]
-            _ = await send_streaming_generate(
-                session, args.router_url, w_tokens, w_out, f"warmup-{run_uid}-{w_idx}"
-            )
-        await asyncio.sleep(0.3)
+        # Warmup Ascend CANN/ATB kernels across representative sequence lengths & multi-turn extend shapes.
+        # Uses disjoint synthetic token IDs and distinct warmup extra_keys so zero prefix cache leaks into timed runs.
+        if args.steady_state_warmup:
+            async def _warm_stream(w_idx: int):
+                w_key = f"sswarm-{run_uid}-{w_idx}"
+                base = [1000 + ((w_idx * 131 + k) % 15000) for k in range(512 + (w_idx % 4) * 256)]
+                hist = list(base)
+                for step_out, step_obs in [(80, 480), (140, 440), (64, 380), (200, 120)]:
+                    r = await send_streaming_generate(session, args.router_url, hist, step_out, w_key)
+                    oids = r["output_ids"] or [3000 + k for k in range(step_out)]
+                    obs = [18000 + ((w_idx * 97 + step_obs + k) % 12000) for k in range(step_obs)]
+                    hist = hist + list(oids) + obs
+
+            n_warm = min(max(4, args.concurrency), 8)
+            await asyncio.gather(*[_warm_stream(i) for i in range(n_warm)])
+            await asyncio.sleep(0.4)
+            if args.dram_clear_host:
+                import socket as _sock, struct as _struct
+                try:
+                    with _sock.create_connection((args.dram_clear_host, args.dram_clear_port), timeout=5.0) as cs:
+                        cs.sendall(_struct.Struct("!BII").pack(6, 0, 0))
+                        _ = cs.recv(1)
+                except OSError:
+                    pass
+            await asyncio.sleep(0.2)
+        else:
+            for w_idx, (w_in, w_out) in enumerate([(256, 140), (768, 32), (1536, 32)]):
+                w_tokens = [2000 + ((w_idx * 997 + k) % 20000) for k in range(w_in)]
+                _ = await send_streaming_generate(
+                    session, args.router_url, w_tokens, w_out, f"warmup-{run_uid}-{w_idx}"
+                )
+            await asyncio.sleep(0.3)
 
         sem = None if args.concurrency >= len(trajs) else asyncio.Semaphore(args.concurrency)
         t0 = time.perf_counter()
@@ -314,6 +345,7 @@ async def main_async(args):
         "max_turns": args.max_turns,
         "concurrency": args.concurrency,
         "inter_turn_ms": args.inter_turn_ms,
+        "exact_output_ids_turns": sum(1 for t in all_turns if t.get("exact_output_ids")),
         "wall_time_s": round(wall_s, 2),
         "mean_session_e2e_s": round(float(np.mean([s["session_e2e_s"] for s in sessions_out])), 2),
         "aggregate_output_tok_s": round(total_output_tokens / max(0.001, wall_s), 2),
@@ -344,5 +376,8 @@ if __name__ == "__main__":
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--inter-turn-ms", type=float, default=0.0)
+    ap.add_argument("--steady-state-warmup", action="store_true")
+    ap.add_argument("--dram-clear-host", type=str, default="")
+    ap.add_argument("--dram-clear-port", type=int, default=25880)
     ap.add_argument("--output-json", type=str, default="")
     asyncio.run(main_async(ap.parse_args()))

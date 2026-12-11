@@ -103,7 +103,10 @@ def ensure_model_and_sync():
         25,
     )
     try:
-        pull_cmd = f"curl -fsS http://{NODE_D_IP}:28899/open_swe_v2_benchmark.json -o {REMOTE_P_DIR}/open_swe_v2_benchmark.json\n"
+        pull_cmd = "".join(
+            f"curl -fsS http://{NODE_D_IP}:28899/{dst_name} -o {REMOTE_P_DIR}/{dst_name}\n"
+            for _, dst_name in files_to_sync
+        )
         if need_model:
             pull_cmd += (
                 f"cd {REMOTE_P_DIR}/models/Qwen2.5-7B-Instruct\n"
@@ -140,20 +143,31 @@ def run_eval(args):
         "server_port": 25880,
         "prefetch_threshold": args.prefetch_threshold,
         "enable_prepublish": args.enable_prepublish,
+        "enable_async_prepublish": not args.disable_async_prepublish,
         "enable_subpage_tail": args.enable_subpage_tail,
         "enable_batch_get": args.enable_batch_get,
+        "enable_nonblocking_reap": not args.disable_nonblocking_reap,
+        "enable_fastpath_skip": not args.disable_fastpath_skip,
+        "decode_stats_path": f"/exp/logs/decode_offload_stats_{args.label}.json",
     }
     extra_cfg_json = json.dumps(extra_cfg, separators=(",", ":"))
 
-    print(f"=== [1/5] Starting D-Local Host DRAM KV Pool on {NODE_D_IP}:25880 (lag={args.async_lag_ms}ms) ===", flush=True)
+    print(
+        f"=== [1/5] Starting D-Local Host DRAM KV Pool on {NODE_D_IP}:25880 "
+        f"(lag={args.async_lag_ms}ms, max_pages={args.dram_max_pages}, policy={args.dram_eviction_policy}) ===",
+        flush=True,
+    )
     remote(
         NODE_D_SUFFIX,
         sudo_wrap(
-            f"""docker run -d --name exp-dram-pool32 --init --net=host \
+            f"""rm -f {REMOTE_D_DIR}/logs/decode_offload_stats_{args.label}.json
+docker run -d --name exp-dram-pool32 --init --net=host \
   -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
   -v {REMOTE_D_DIR}:/exp \
   --entrypoint python3 {IMAGE} \
-  /exp/superpod_dram_store.py --serve --host 0.0.0.0 --port 25880 --async-lag-ms {args.async_lag_ms}
+  /exp/superpod_dram_store.py --serve --host 0.0.0.0 --port 25880 \
+  --async-lag-ms {args.async_lag_ms} --max-pages {args.dram_max_pages} \
+  --eviction-policy {args.dram_eviction_policy}
 for i in $(seq 1 15); do
   if ss -H -ltn "sport = :25880" | grep -q .; then echo DRAM_POOL_READY; exit 0; fi
   sleep 1
@@ -175,6 +189,16 @@ docker logs exp-dram-pool32; exit 1"""
     )
 
     print(f"=== [2/5] Starting Prefill (TP=2, page_size={args.page_size}, thresh={args.prefetch_threshold}) on {NODE_P_IP}:18000 ===", flush=True)
+    p_hicache_mem_arg = (
+        f"--hicache-size {args.hicache_size_p}"
+        if args.hicache_size_p > 0
+        else "--hicache-ratio 1.5"
+    )
+    p_max_total_tokens_arg = (
+        f"--max-total-tokens {args.max_total_tokens_p}"
+        if args.max_total_tokens_p > 0
+        else ""
+    )
     prefill_inner = (
         "unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING; "
         "set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh; set -u; "
@@ -186,9 +210,9 @@ docker logs exp-dram-pool32; exit 1"""
         f"--model-path /exp/models/Qwen2.5-7B-Instruct --served-model-name qwen25-7b "
         f"--disaggregation-mode prefill --disaggregation-transfer-backend ascend --disaggregation-bootstrap-port 18998 "
         f"--host {NODE_P_IP} --port 18000 --tp-size 2 --device npu --attention-backend ascend --dtype bfloat16 "
-        f"--page-size {args.page_size} --context-length 16384 --mem-fraction-static 0.70 --max-running-requests 32 "
-        f"--disable-cuda-graph --enable-cache-report --enable-metrics --trust-remote-code "
-        f"--enable-hierarchical-cache --hicache-ratio 1.5 --hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
+        f"--page-size {args.page_size} --context-length 16384 --mem-fraction-static {args.mem_fraction_p} {p_max_total_tokens_arg} --max-running-requests 32 "
+        f"--disable-cuda-graph --return-output-ids --enable-cache-report --enable-metrics --trust-remote-code "
+        f"--enable-hierarchical-cache {p_hicache_mem_arg} --hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
         f"--hicache-write-policy write_through --hicache-storage-backend dynamic --hicache-storage-prefetch-policy wait_complete "
         f"--hicache-storage-backend-extra-config '{extra_cfg_json}' > /exp/logs/prefill_{args.label}.log 2>&1"
     )
@@ -230,7 +254,7 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
             f"--hicache-storage-backend-extra-config '{extra_cfg_json}' "
         )
     graph_args = (
-        "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 4 6 8 12 16"
+        "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 10 12 16"
         if args.enable_npu_graph_decode
         else "--disable-cuda-graph"
     )
@@ -247,7 +271,7 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
         f"--disaggregation-mode decode --disaggregation-transfer-backend ascend "
         f"--host {NODE_D_IP} --port 18003 --tp-size 2 --device npu --attention-backend ascend --dtype bfloat16 "
         f"--page-size {args.page_size} --context-length 16384 --mem-fraction-static 0.70 --max-running-requests 32 "
-        f"{graph_args} --enable-cache-report --enable-metrics --trust-remote-code "
+        f"{graph_args} --return-output-ids --enable-cache-report --enable-metrics --trust-remote-code "
         f"{decode_offload_args} > /exp/logs/decode_{args.label}.log 2>&1"
     )
     decode_b64 = base64.b64encode(decode_inner.encode("utf-8")).decode("ascii")
@@ -313,6 +337,11 @@ docker logs exp-pd-router23; exit 1"""
         45,
     )
 
+    warmup_flag = (
+        f"--steady-state-warmup --dram-clear-host {NODE_D_IP} --dram-clear-port 25880"
+        if args.steady_state_warmup
+        else ""
+    )
     print(f"=== [5/5] Running Open-SWE v2.0 Multi-Turn Replay ({args.label}) ===", flush=True)
     out = remote(
         NODE_P_SUFFIX,
@@ -329,6 +358,7 @@ docker logs exp-pd-router23; exit 1"""
   --max-turns {args.max_turns} \
   --concurrency {args.concurrency} \
   --inter-turn-ms {args.inter_turn_ms} \
+  {warmup_flag} \
   --output-json /exp/results/{args.label}.json
 echo "=== DRAM_POOL_STATS ==="
 docker run --rm --net=host -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -v {REMOTE_P_DIR}:/exp \
@@ -352,6 +382,19 @@ docker run --rm --net=host -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -v {REMOTE_P_DIR}:
         if b0 != -1 and b1 != -1:
             result["dram_pool_stats"] = json.loads(sraw[b0 : b1 + 1])
 
+    if args.decode_offload and args.use_overlay:
+        try:
+            dstat_out = remote(
+                NODE_D_SUFFIX,
+                f"sleep 1.2; cat {REMOTE_D_DIR}/logs/decode_offload_stats_{args.label}.json 2>/dev/null || true",
+                20,
+            )
+            b0, b1 = dstat_out.find("{"), dstat_out.rfind("}")
+            if b0 != -1 and b1 != -1:
+                result["decode_offload_stats"] = json.loads(dstat_out[b0 : b1 + 1])
+        except Exception:
+            pass
+
     out_path = Path(args.output_json) if args.output_json else (REPO_ROOT / "results" / f"{args.label}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -370,15 +413,29 @@ if __name__ == "__main__":
     ap.add_argument("--decode-offload", action="store_true")
     ap.add_argument("--use-overlay", action="store_true")
     ap.add_argument("--enable-prepublish", action="store_true")
+    ap.add_argument("--disable-async-prepublish", action="store_true")
+    ap.add_argument("--disable-nonblocking-reap", action="store_true")
+    ap.add_argument("--disable-fastpath-skip", action="store_true")
     ap.add_argument("--enable-subpage-tail", action="store_true")
     ap.add_argument("--enable-batch-get", action="store_true")
     ap.add_argument("--enable-npu-graph-decode", action="store_true")
     ap.add_argument("--io-backend", type=str, default="direct", choices=["direct", "kernel_ascend"])
     ap.add_argument("--async-lag-ms", type=float, default=120.0)
+    ap.add_argument("--dram-max-pages", type=int, default=0)
+    ap.add_argument(
+        "--dram-eviction-policy",
+        type=str,
+        default="ancestor_heat",
+        choices=["lru", "ancestor_heat"],
+    )
+    ap.add_argument("--mem-fraction-p", type=float, default=0.70)
+    ap.add_argument("--max-total-tokens-p", type=int, default=0)
+    ap.add_argument("--hicache-size-p", type=int, default=0)
     ap.add_argument("--num-trajectories", type=int, default=6)
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--inter-turn-ms", type=float, default=0.0)
+    ap.add_argument("--steady-state-warmup", action="store_true")
     ap.add_argument("--output-json", type=str, default="")
     args = ap.parse_args()
 
