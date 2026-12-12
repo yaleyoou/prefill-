@@ -77,10 +77,11 @@ class DecodeKVCacheOffloadManager:
         kv_cache = self.token_to_kv_pool_allocator.get_kvcache()
         if not isinstance(kv_cache, (MHATokenToKVPool, MLATokenToKVPool)):
             raise ValueError("Unsupported KV cache type for decode offload")
+        self.is_mla_model = isinstance(kv_cache, MLATokenToKVPool)
         self.decode_host_mem_pool = build_kv_host_pool(
             kv_pool=kv_cache,
             page_size=self.page_size,
-            use_mla=isinstance(kv_cache, MLATokenToKVPool),
+            use_mla=self.is_mla_model,
         )
 
         self.tp_group = tp_group
@@ -291,8 +292,10 @@ class DecodeKVCacheOffloadManager:
         )
         if len(page_hashes) > 0:
             state.last_hash = page_hashes[-1]
-            if self.enable_prepublish and hasattr(
-                self.cache_controller.storage_backend, "prepublish"
+            if (
+                self.enable_prepublish
+                and (self.tp_rank == 0 or not self.is_mla_model)
+                and hasattr(self.cache_controller.storage_backend, "prepublish")
             ):
                 tp0 = time.perf_counter()
                 try:

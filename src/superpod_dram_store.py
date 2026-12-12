@@ -739,11 +739,32 @@ class SuperPodDramStore(HiCacheStorage):
         self.transport = str(extra.get("transport", "tcp"))  # "tcp" | "memfabric_bm"
         self.bm_store_url = str(extra.get("bm_store_url", ""))
         self.bm_world_size = int(extra.get("bm_world_size", 4))
-        self.bm_rank = int(extra.get("bm_rank_base", 0)) + int(storage_config.tp_rank)
-        self.bm_local_dram_gib = int(extra.get("bm_local_dram_gib", 2))
+        self.role = str(extra.get("role", ""))
+        self.is_mla_model = bool(getattr(storage_config, "is_mla_model", False))
+        self.tp_rank = int(getattr(storage_config, "tp_rank", 0))
+        self.bm_decode_mla_tp0_only = bool(extra.get("bm_decode_mla_tp0_only", False))
+        self._bm_disabled_rank = (
+            self.transport == "memfabric_bm"
+            and self.bm_decode_mla_tp0_only
+            and self.is_mla_model
+            and self.role == "decode"
+            and self.tp_rank != 0
+        )
+        self.bm_rank = int(extra.get("bm_rank_base", 0)) + self.tp_rank
+        writer_dram_gib = int(extra.get("bm_local_dram_gib", 2))
+        reader_dram_gib = int(extra.get("bm_reader_dram_gib", writer_dram_gib))
+        # All ranks MUST share identical max_dram_size so HYBM GVA slot stride matches!
+        self.bm_max_dram_gib = max(writer_dram_gib, reader_dram_gib)
+        # In MLA mode only tp_rank==0 writes; other Prefill ranks only read via G2L
+        self.bm_local_dram_gib = (
+            reader_dram_gib
+            if (self.is_mla_model and self.tp_rank != 0)
+            else writer_dram_gib
+        )
         self.bm_read_mode = str(extra.get("bm_read_mode", "g2l_bounce"))  # "g2l_bounce" | "g2h"
         self.bm_write_mode = str(extra.get("bm_write_mode", "h2d_l2g_bounce"))  # "h2d_l2g_bounce" | "h2g"
         self.bm_bounce_max_pages = int(extra.get("bm_bounce_max_pages", 64))
+        self.bm_bounce_max_bytes = int(extra.get("bm_bounce_max_bytes", 128 * 1024 * 1024))
         self.bm_init_delay_s = float(extra.get("bm_init_delay_s", 2.5))
 
         try:
@@ -782,8 +803,12 @@ class SuperPodDramStore(HiCacheStorage):
         self._acl_bounce_bytes: int = 0
         self._acl_stream = None
         self._kv_n_comp: int = 0
-        self._kv_elem_bytes: int = 0
+        self._kv_comp_sizes: list[int] = []
         self._kv_comp_bases: list[int] = []
+        self._kv_comp_slot_offs: list[int] = []
+        self._kv_comp_bounce_offs: list[int] = []
+        self._kv_page_bytes: int = 0
+        self._eff_bounce_pages: int = 0
         self._bm_init_started = False
 
         logger.info(
@@ -796,6 +821,11 @@ class SuperPodDramStore(HiCacheStorage):
     def register_mem_pool_host(self, mem_pool_host):
         super().register_mem_pool_host(mem_pool_host)
         self.mem_pool_host = mem_pool_host
+        if self._bm_disabled_rank:
+            logger.info(
+                f"[SuperPodDramStore v5] MLA decode non-tp0 (tp_rank={self.tp_rank}): skipping BM join"
+            )
+            return
         if self.transport == "memfabric_bm" and not self._bm_init_started:
             self._bm_init_started = True
             t = threading.Thread(
@@ -864,10 +894,11 @@ class SuperPodDramStore(HiCacheStorage):
                     s.close()
 
             local_dram_bytes = self.bm_local_dram_gib * (1024 ** 3)
+            max_dram_bytes = self.bm_max_dram_gib * (1024 ** 3)
             mem = bm.create2(
                 id=0,
                 local_dram_size=local_dram_bytes,
-                max_dram_size=local_dram_bytes,
+                max_dram_size=max_dram_bytes,
                 local_hbm_size=0,
                 max_hbm_size=0,
                 data_op_type=bm.BmDataOpType.SDMA,
@@ -930,33 +961,51 @@ class SuperPodDramStore(HiCacheStorage):
 
     def _ensure_kv_layout_and_bounce(
         self, host_indices: torch.Tensor, need_bounce: bool
-    ) -> tuple[list[int], int, int]:
-        """Lazily resolve host KV component base ptrs (supports both MHA n_comp=2 & MLA n_comp=1)
-        and allocate pure C++ ACL bounce memory + stream (zero torch_npu contention)."""
+    ) -> tuple[list[int], list[int], list[int], list[int], int, int]:
+        """Lazily resolve host KV component base ptrs & sizes (supports MHA n_comp=2,
+        MLA n_comp=1/2, and GLM-5.2 DSA page_first_kv_split n_comp=3/4 with heterogeneous
+        component sizes) and allocate pure C++ ACL bounce memory + stream."""
         pool = self.mem_pool_host
         if self._kv_n_comp == 0:
             ptrs, sizes = pool.get_page_buffer_meta(host_indices[: pool.page_size])
             n_comp = len(ptrs)
-            assert n_comp in (1, 2), f"Expected 1 (MLA) or 2 (MHA) ptrs/page, got {n_comp}"
-            elem_bytes = int(sizes[0])
-            assert all(int(s) == elem_bytes for s in sizes), f"Non-uniform component sizes: {sizes}"
+            assert n_comp >= 1 and len(sizes) == n_comp, (
+                f"Invalid get_page_buffer_meta: ptrs={len(ptrs)}, sizes={len(sizes)}"
+            )
+            comp_sizes = [int(s) for s in sizes]
             pid0 = int(host_indices[0].item()) // pool.page_size
-            comp_bases = [int(ptrs[c]) - pid0 * elem_bytes for c in range(n_comp)]
+            comp_bases = [int(ptrs[c]) - pid0 * comp_sizes[c] for c in range(n_comp)]
             if len(host_indices) >= 2 * pool.page_size:
                 ptrs1, _ = pool.get_page_buffer_meta(
                     host_indices[pool.page_size : 2 * pool.page_size]
                 )
                 pid1 = int(host_indices[pool.page_size].item()) // pool.page_size
                 for c in range(n_comp):
-                    assert comp_bases[c] + pid1 * elem_bytes == int(ptrs1[c]), (
+                    assert comp_bases[c] + pid1 * comp_sizes[c] == int(ptrs1[c]), (
                         f"Component {c} stride mismatch: base={hex(comp_bases[c])}, pid1={pid1}"
                     )
+            page_bytes = sum(comp_sizes)
+            slot_offs: list[int] = []
+            acc = 0
+            for sz in comp_sizes:
+                slot_offs.append(acc)
+                acc += sz
+            eff_max_c = max(
+                4, min(self.bm_bounce_max_pages, self.bm_bounce_max_bytes // max(1, page_bytes))
+            )
+            bounce_offs = [off * eff_max_c for off in slot_offs]
+
             self._kv_n_comp = n_comp
-            self._kv_elem_bytes = elem_bytes
+            self._kv_comp_sizes = comp_sizes
             self._kv_comp_bases = comp_bases
+            self._kv_comp_slot_offs = slot_offs
+            self._kv_comp_bounce_offs = bounce_offs
+            self._kv_page_bytes = page_bytes
+            self._eff_bounce_pages = eff_max_c
             logger.info(
                 f"[SuperPodDramStore v5] Verified zero-copy KV layout (pure ACL DMA): "
-                f"n_comp={n_comp}, elem_bytes={elem_bytes}, page_bytes={n_comp * elem_bytes}"
+                f"n_comp={n_comp}, comp_sizes={comp_sizes}, page_bytes={page_bytes}, "
+                f"bounce_pages={eff_max_c}"
             )
 
         if need_bounce and self._acl_bounce_ptr == 0:
@@ -965,7 +1014,7 @@ class SuperPodDramStore(HiCacheStorage):
                 import acl as _acl
                 acl = _acl
                 self._acl_mod = acl
-            need_bytes = self._kv_n_comp * self.bm_bounce_max_pages * self._kv_elem_bytes
+            need_bytes = self._eff_bounce_pages * self._kv_page_bytes
             dev_ptr, rc = acl.rt.malloc(need_bytes, 0)
             if rc != 0 or dev_ptr == 0:
                 raise RuntimeError(f"acl.rt.malloc({need_bytes}) failed rc={rc}")
@@ -980,7 +1029,14 @@ class SuperPodDramStore(HiCacheStorage):
                 f"[SuperPodDramStore v5] Allocated pure ACL bounce buffer: "
                 f"{need_bytes / (1024 * 1024):.1f} MiB on dev={self.device_id}"
             )
-        return self._kv_comp_bases, self._kv_n_comp, self._kv_elem_bytes
+        return (
+            self._kv_comp_bases,
+            self._kv_comp_sizes,
+            self._kv_comp_slot_offs,
+            self._kv_comp_bounce_offs,
+            self._kv_page_bytes,
+            self._eff_bounce_pages,
+        )
 
     def _report_telemetry(self, delta: dict) -> None:
         try:
@@ -1086,10 +1142,15 @@ class SuperPodDramStore(HiCacheStorage):
         need_bounce = (self.bm_write_mode == "h2d_l2g_bounce")
         with self._bm_io_lock:
             self._ensure_acl_thread_context()
-            comp_bases, n_comp, elem_bytes = self._ensure_kv_layout_and_bounce(
-                host_indices, need_bounce=need_bounce
-            )
-            page_bytes = n_comp * elem_bytes
+            (
+                comp_bases,
+                comp_sizes,
+                comp_slot_offs,
+                comp_bounce_offs,
+                page_bytes,
+                max_c,
+            ) = self._ensure_kv_layout_and_bounce(host_indices, need_bounce=need_bounce)
+            n_comp = len(comp_sizes)
             slot_stride = (page_bytes + 4095) & ~4095
 
             # 1. Allocate local slab slots on OWN bm_rank (skip keys already present in pool)
@@ -1132,8 +1193,6 @@ class SuperPodDramStore(HiCacheStorage):
             if need_bounce:
                 acl = self._acl_mod
                 stream = self._acl_stream
-                max_c = self.bm_bounce_max_pages
-                comp_stride = max_c * elem_bytes
                 b_base = self._acl_bounce_ptr
                 for cs in range(0, len(to_write), max_c):
                     chunk = to_write[cs : cs + max_c]
@@ -1142,10 +1201,11 @@ class SuperPodDramStore(HiCacheStorage):
 
                     th0 = time.perf_counter()
                     for b0, p0, rlen in runs:
-                        sz = rlen * elem_bytes
                         for c in range(n_comp):
-                            dst_b = b_base + c * comp_stride + b0 * elem_bytes
-                            src_h = comp_bases[c] + p0 * elem_bytes
+                            csz = comp_sizes[c]
+                            sz = rlen * csz
+                            dst_b = b_base + comp_bounce_offs[c] + b0 * csz
+                            src_h = comp_bases[c] + p0 * csz
                             rc_m = acl.rt.memcpy_async(dst_b, sz, src_h, sz, 1, stream)
                             if rc_m != 0:
                                 logger.error(f"[BM rank={self.bm_rank}] ACL H2D memcpy_async rc={rc_m}")
@@ -1160,9 +1220,10 @@ class SuperPodDramStore(HiCacheStorage):
                     for bi, (_, _, off, _) in enumerate(chunk):
                         slot = my_gva + off
                         for c in range(n_comp):
-                            srcs.append(b_base + c * comp_stride + bi * elem_bytes)
-                            dsts.append(slot + c * elem_bytes)
-                            sizes.append(elem_bytes)
+                            csz = comp_sizes[c]
+                            srcs.append(b_base + comp_bounce_offs[c] + bi * csz)
+                            dsts.append(slot + comp_slot_offs[c])
+                            sizes.append(csz)
                     tl0 = time.perf_counter()
                     rc = mem.copy_data_batch(srcs, dsts, sizes, len(srcs), bm_mod.BmCopyType.L2G, 0)
                     l2g_ms += (time.perf_counter() - tl0) * 1000.0
@@ -1174,9 +1235,10 @@ class SuperPodDramStore(HiCacheStorage):
                 for _, _, off, pid in to_write:
                     slot = my_gva + off
                     for c in range(n_comp):
-                        srcs.append(comp_bases[c] + pid * elem_bytes)
-                        dsts.append(slot + c * elem_bytes)
-                        sizes.append(elem_bytes)
+                        csz = comp_sizes[c]
+                        srcs.append(comp_bases[c] + pid * csz)
+                        dsts.append(slot + comp_slot_offs[c])
+                        sizes.append(csz)
                 rc = mem.copy_data_batch(srcs, dsts, sizes, len(srcs), bm_mod.BmCopyType.H2G, 0)
                 if rc != 0:
                     logger.error(f"[BM rank={self.bm_rank}] H2G copy_data_batch failed rc={rc}")
@@ -1261,10 +1323,15 @@ class SuperPodDramStore(HiCacheStorage):
         need_bounce = (self.bm_read_mode == "g2l_bounce")
         with self._bm_io_lock:
             self._ensure_acl_thread_context()
-            comp_bases, n_comp, elem_bytes = self._ensure_kv_layout_and_bounce(
-                host_indices, need_bounce=need_bounce
-            )
-            page_bytes = n_comp * elem_bytes
+            (
+                comp_bases,
+                comp_sizes,
+                comp_slot_offs,
+                comp_bounce_offs,
+                page_bytes,
+                max_c,
+            ) = self._ensure_kv_layout_and_bounce(host_indices, need_bounce=need_bounce)
+            n_comp = len(comp_sizes)
             bm_mod = self._bm_mod
             mem = self._bm_mem
             peer_gvas = self._peer_gvas
@@ -1276,8 +1343,6 @@ class SuperPodDramStore(HiCacheStorage):
             if need_bounce:
                 acl = self._acl_mod
                 stream = self._acl_stream
-                max_c = self.bm_bounce_max_pages
-                comp_stride = max_c * elem_bytes
                 b_base = self._acl_bounce_ptr
                 for cs in range(0, len(hits), max_c):
                     chunk = hits[cs : cs + max_c]
@@ -1288,9 +1353,10 @@ class SuperPodDramStore(HiCacheStorage):
                             return [False] * n_pages
                         slot = peer_gvas[owner_rank] + off
                         for c in range(n_comp):
-                            srcs.append(slot + c * elem_bytes)
-                            dsts.append(b_base + c * comp_stride + bi * elem_bytes)
-                            sizes.append(elem_bytes)
+                            csz = comp_sizes[c]
+                            srcs.append(slot + comp_slot_offs[c])
+                            dsts.append(b_base + comp_bounce_offs[c] + bi * csz)
+                            sizes.append(csz)
 
                     tg0 = time.perf_counter()
                     rc = mem.copy_data_batch(srcs, dsts, sizes, len(srcs), bm_mod.BmCopyType.G2L, 0)
@@ -1303,10 +1369,11 @@ class SuperPodDramStore(HiCacheStorage):
                     runs = _coalesce_page_runs(c_pids)
                     td0 = time.perf_counter()
                     for b0, p0, rlen in runs:
-                        sz = rlen * elem_bytes
                         for c in range(n_comp):
-                            dst_h = comp_bases[c] + p0 * elem_bytes
-                            src_b = b_base + c * comp_stride + b0 * elem_bytes
+                            csz = comp_sizes[c]
+                            sz = rlen * csz
+                            dst_h = comp_bases[c] + p0 * csz
+                            src_b = b_base + comp_bounce_offs[c] + b0 * csz
                             rc_m = acl.rt.memcpy_async(dst_h, sz, src_b, sz, 2, stream)
                             if rc_m != 0:
                                 logger.error(f"[BM rank={self.bm_rank}] ACL D2H memcpy_async rc={rc_m}")
@@ -1324,9 +1391,10 @@ class SuperPodDramStore(HiCacheStorage):
                         return [False] * n_pages
                     slot = peer_gvas[owner_rank] + off
                     for c in range(n_comp):
-                        srcs.append(slot + c * elem_bytes)
-                        dsts.append(comp_bases[c] + pid * elem_bytes)
-                        sizes.append(elem_bytes)
+                        csz = comp_sizes[c]
+                        srcs.append(slot + comp_slot_offs[c])
+                        dsts.append(comp_bases[c] + pid * csz)
+                        sizes.append(csz)
                 rc = mem.copy_data_batch(srcs, dsts, sizes, len(srcs), bm_mod.BmCopyType.G2H, 0)
                 if rc != 0:
                     logger.error(f"[BM rank={self.bm_rank}] G2H copy_data_batch failed rc={rc}")

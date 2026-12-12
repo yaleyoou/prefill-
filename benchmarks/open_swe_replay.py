@@ -131,12 +131,23 @@ async def replay_trajectory(
 ) -> dict:
     # Pre-tokenize init prompt and ALL tool observations before timed loop so tight-loop
     # inter-turn dispatch achieves true <1 ms gap (no tokenizer CPU jitter between turns!).
-    # Fixed-width 8-digit decimal salt guarantees identical BPE token lengths across Pass-1 & Pass-2
-    # while keeping prefix hashes 100% disjoint.
-    init_ids = tokenizer.encode(
-        f"[session:{session_salt8}:{traj_idx:02d}]\n" + traj["init_prompt_text"],
+    # Prepend 6 exact integer token IDs directly onto init_ids (bypassing multi-digit BPE
+    # merging variability across tokenizers such as GLM-5.2 vs Qwen2.5) so Pass-1 and Pass-2
+    # always have 100% identical prompt shapes while keeping prefix hashes completely disjoint.
+    base_init_ids = tokenizer.encode(
+        f"[session:{traj_idx:02d}]\n" + traj["init_prompt_text"],
         add_special_tokens=False,
     )
+    salt_int = int(session_salt8)
+    salt_prefix_ids = [
+        2000 + ((salt_int + traj_idx * 97) % 10000),
+        12000 + (((salt_int // 10) + traj_idx * 131) % 10000),
+        22000 + (((salt_int // 100) + traj_idx * 193) % 10000),
+        32000 + (((salt_int // 1000) + traj_idx * 257) % 10000),
+        42000 + (((salt_int // 10000) + traj_idx * 313) % 10000),
+        52000 + (((salt_int // 100000) + traj_idx * 389) % 10000),
+    ]
+    init_ids = salt_prefix_ids + base_init_ids
     if len(init_ids) > max_init_tokens:
         init_ids = init_ids[:max_init_tokens]
 

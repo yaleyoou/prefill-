@@ -19,11 +19,21 @@ Under standard PD disaggregation in closed-loop multi-turn agentic workloads, De
 
 ---
 
-## End-to-End Experimental Progression (Iterations 0 → 6)
+## End-to-End Experimental Progression (Iterations 0 → 7)
+
+### 1. Frontier 744B MoE Validation (`GLM-5.2 W4A8`, 32 Ascend 910C Dies, Real Open-SWE v2.0)
+
+![GLM-5.2 W4A8 744B 32-Die Open-SWE v2.0 Validation](reports/glm52_w4a8_openswe_iter07.png)
+
+Full 32-die (`npu1-23` Prefill `TP=16/EP=16` ↔ `npu1-32` Decode `TP=16/EP=16`, MLA+DSA `k+v+index_k` three-tensor zero-copy `interface_v1`, NPU Graph Decode) controlled evaluation on real `nvidia/Open-SWE-Traces` v2.0 (`6` trajectories × `8` turns = `48` turns, `concurrency=6`, `inter_turn_ms=0.0`, `async_lag_ms=120.0`, shape-exact `--two-pass-steady`):
+- **`Proposed v5 BM (p128)`**: **`97.16%`** historical reuse (`98.27%` long), **`-70.1%`** redundant tokens (`10,224 → 3,056`), **`0` `PutEnd` lag misses** (`32` rescued vs `32` misses in Upstream `G2b`), follow-up TTFT Mean **`619.3 ms` (`-14.9%` vs G1)** / P50 **`459.9 ms` (`-12.1%`)** / P99 **`1,830.3 ms` (`-29.4%`)**, all-turns TTFT Mean **`1,174.0 ms`** (beats both G1 `1,239.9` and G2b `1,485.3`), Decode TPOT **`41.82 ms` (`+0.48%` vs G1, faster than G2b `42.04 ms`)**, Wall **`83.36 s` (`114.03 tok/s`, `-2.34 s` faster than G2b)**, **`114.9 GB/s` TP=16 MemFabric UB pull (`159.0 GB/s` pure G2L)**, `99.61%` TP=16 `all_reduce` skip.
+- **`Proposed v5 BM (p64)`**: **`98.59%`** historical reuse (`99.01%` long / `97.82%` short `<128`), **`-85.1%`** redundant tokens (`10,224 → 1,520`, `-54.1%` vs G2b), **`0` lag misses (`336` rescued)**, lowest steady-state P50 TTFT on both long (`455.0 ms`) and short (`631.1 ms`, `-21.2%` vs G1) turns, **`116.0 GB/s` TP=16 pull (`161.9 GB/s` pure G2L)**, `43.1 ms` (`1.0` step) EOS HBM hold, TPOT `+1.87%`.
+
+### 2. Full Scale-Up, UB/HCCS Data Plane & Constrained-DRAM Progression (`Qwen2.5-7B-Instruct`, Iter 1–6)
 
 ![Open-SWE v2.0 Iterations 1-6 Progression](reports/open_swe_v2_iterations.png)
 
-All end-to-end evaluations run on dual Ascend 910C nodes (`npu1-23` Prefill TP=2 + SGLang PD Router ↔ `npu1-32` Decode TP=2 + D-Local Host DRAM KV Pool), `Qwen2.5-7B-Instruct` BF16, and real **`nvidia/Open-SWE-Traces` (`config=v2.0`: `claudecode`, `openhands`, `sweagent`)**.
+All Qwen2.5-7B evaluations run on dual Ascend 910C nodes (`npu1-23` Prefill TP=2 + SGLang PD Router ↔ `npu1-32` Decode TP=2 + D-Local Host DRAM KV Pool), BF16, and real **`nvidia/Open-SWE-Traces` (`config=v2.0`: `claudecode`, `openhands`, `sweagent`)**.
 
 ### Summary Across Iterations
 
@@ -38,16 +48,17 @@ All end-to-end evaluations run on dual Ascend 910C nodes (`npu1-23` Prefill TP=2
 | **Iter 5B · Constrained DRAM Eviction** | **120t, 16K P-HBM + 2.3GB DRAM** | **`57.00%` vs `45.84%` (LRU)** | **`-36,520` (`-20.6%` vs LRU)** | **`-80.5%` orphan pages (`1,731 → 337`), `-29.2%` P99 TTFT** | **[iter05](reports/iter05_scaleup_and_eviction.md)** |
 | **Iter 6A · MemFabric UB + Pure ACL** | **120t, 12-conc, Zero-Copy `v1`** | **`99.47%` (p32) / `99.72%` (p16)** | **`1,751` (`-93.9%`) / `903` (`-96.9%`)** | **`22.0 GB/s` TP2 pull (`0.52 ms`, `31×` TCP); TTFT Mean `-37.1%`, P99 `-89.0%`** | **[iter06](reports/iter06_memfabric_ub_dataplane.md)** |
 | **Iter 6B · Constrained DRAM over UB** | **120t, 16K P-HBM + 2.3GB DRAM** | **`59.16%` (`+13.32 pp` vs LRU)** | **`133,783` (`-24.7%` vs LRU)** | **`39.5 GB/s` TP2 (`94.8` G2L); P50 TTFT `156.4 ms` (`-37.8%` vs G1, `-42.5%` vs TCP)** | **[iter06](reports/iter06_memfabric_ub_dataplane.md)** |
+| **Iter 7 · 744B GLM-5.2 W4A8 (32 Dies)** | **48t, 6-conc, TP=16 MLA+DSA** | **`97.16%` (p128) / `98.59%` (p64)** | **`3,056` (`-70.1%`) / `1,520` (`-85.1%`)** | **`115–162 GB/s` TP16 UB pull; `p128` TTFT `-14.9%`, TPOT `+0.48%`, `0` lag misses** | **[iter07](reports/iter07_glm52_w4a8_openswe.md)** |
 
 ---
 
 ## Repository Structure
 - `datasets/`: Open-SWE v2.0 fetcher (`fetch_open_swe_v2.py`) and 12-trajectory / 120-turn benchmark (`open_swe_v2_benchmark.json`).
-- `src/`: Cross-node DRAM KV pool (`superpod_dram_store.py` v5: MemFabric BigMemory UB/HCCS SDMA + pure C++ ACL async DMA, `interface_v1` zero-copy MHA/MLA support, `OP_PREPUBLISH_NOACK`, `O(1)` `ancestor_heat` eviction) and Decode offload manager overlay (`decode_kvcache_offload_overlay.py` v4: non-blocking reap, lockstep `all_reduce` skip, telemetry).
-- `benchmarks/`: Hardware micro-benchmarks (`exp_npu_microbench.py`, `exp_crossnode_hccl.py`, `bench_memfabric_bm.py`) and closed-loop Open-SWE v2.0 PD replay evaluator (`open_swe_replay.py`).
-- `scripts/`: Remote bastion executor (`bhs_exec.py`, env-var credentials only), automated 2-node `1P1D` runner (`run_1p1d_eval.py`, Two-Pass Steady-State Protocol), and figure generator (`plot_iterations.py`).
-- `results/`: Raw JSON outputs for Iterations 0–6 (`iter00_*` through `iter06_*`).
-- `reports/`: Per-iteration quantitative analysis reports (`iter01`–`iter06`) and rendered 300-DPI progression figure.
+- `src/`: Cross-node DRAM KV pool (`superpod_dram_store.py` v5: MemFabric BigMemory UB/HCCS SDMA + pure C++ ACL async DMA, arbitrary multi-component `interface_v1` zero-copy MHA/MLA/DSA support, `OP_PREPUBLISH_NOACK`, `O(1)` `ancestor_heat` eviction) and Decode offload manager overlay (`decode_kvcache_offload_overlay.py` v4: non-blocking reap, lockstep `all_reduce` skip, MLA TP0 prepublish deduplication, telemetry).
+- `benchmarks/`: Hardware micro-benchmarks (`exp_npu_microbench.py`, `exp_crossnode_hccl.py`, `bench_memfabric_bm.py`) and closed-loop Open-SWE v2.0 PD replay evaluator (`open_swe_replay.py` with tokenizer-agnostic exact integer salt IDs).
+- `scripts/`: Remote bastion executor (`bhs_exec.py`, env-var credentials only), automated 2-node `1P1D` runners (`run_1p1d_eval.py` for Qwen2.5-7B and `run_glm52_1p1d_eval.py` for 744B GLM-5.2 W4A8 across 32 dies), and figure generators (`plot_iterations.py`, `plot_glm52_iter07.py`).
+- `results/`: Raw JSON outputs for Iterations 0–7 (`iter00_*` through `iter07_*`).
+- `reports/`: Per-iteration quantitative analysis reports (`iter01`–`iter07`) and rendered 300-DPI validation figures.
 
 ## Environment Variables for Cluster Execution
 Never hardcode credentials. Export locally before running `scripts/run_1p1d_eval.py`:
