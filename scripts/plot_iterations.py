@@ -34,6 +34,11 @@ i5b_g1 = load("iter05_5b_g1_bounded")
 i5b_lru = load("iter05_5b_evict_lru")
 i5b_anc = load("iter05_5b_evict_ancestor_heat")
 
+i6_p32 = load("iter06_12c_g4_v5_acl_p32")
+i6_p16 = load("iter06_12c_g4_v5_acl_p16")
+i6_5b = load("iter06_5b_bm_evict_ancestor_heat")
+i6_mb = load("iter06_memfabric_microbench")
+
 
 def panel_a_12c_redundant_stacked():
     """Panel (a): Full 12-concurrency (120 turns / 108 follow-ups) redundant recomputed tokens stacked by Short vs Long."""
@@ -44,8 +49,8 @@ def panel_a_12c_redundant_stacked():
     items = [
         ("G1 无复用\n(page=128)", i5_g1, "#94a3b8", "#64748b"),
         ("G2b 上游调优\n(page=128,18漏中)", i5_g2b, "#fb923c", "#ea580c"),
-        ("本课题 v4\n(page=32 推荐)", i5_p32, "#2dd4bf", "#0d9488"),
-        ("本课题 v4\n(page=16 极值)", i5_p16, "#14b8a6", "#0f766e"),
+        ("本课题 v5 UB\n(page=32 推荐)", i6_p32, "#2dd4bf", "#0d9488"),
+        ("本课题 v5 UB\n(page=16 极值)", i6_p16, "#14b8a6", "#0f766e"),
     ]
     ymax = 32000.0
     lines = [f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" xmlns="http://www.w3.org/2000/svg">']
@@ -94,61 +99,45 @@ def panel_a_12c_redundant_stacked():
     return "\n".join(lines)
 
 
-def panel_b_pareto_curve():
-    """Panel (b): Ascend 910C NPU-Graph page_size Pareto Frontier (TPOT P50 vs Historical Reuse %)."""
+def panel_b_memfabric_ub_speedup():
+    """Panel (b): Iter 6 Native MemFabric BigMemory UB/HCCS SDMA Bandwidth & TTFT Speedup vs v4 TCP."""
     w, h = 500, 240
-    ml, mr, mt, mb = 56, 26, 26, 44
-    pw, ph = w - ml - mr, h - mt - mb
+    ml, mr, mt, mb = 152, 100, 28, 22
+    pw = w - ml - mr
 
-    # x = TPOT P50 (ms), y = Historical Reuse (%)
-    xmin, xmax = 10.75, 12.15
-    ymin, ymax = 89.0, 102.2
+    g2l_tp2 = round(i6_mb["read_ranks"]["2"]["g2l"]["128"]["gbps"] + i6_mb["read_ranks"]["3"]["g2l"]["128"]["gbps"], 1)
+    bnc_tp2 = round(i6_mb["read_ranks"]["2"]["g2l_whole_transpose_d2h"]["128"]["gbps"] + i6_mb["read_ranks"]["3"]["g2l_whole_transpose_d2h"]["128"]["gbps"], 1)
+    e2e_6b = round(2.0 * i6_5b["dram_pool_stats"]["bm_get_effective_gbps"], 1)
+    e2e_6a = round(2.0 * i6_p32["dram_pool_stats"]["bm_get_effective_gbps"], 1)
 
-    pts = [
-        ("G1 无复用 (p128)", i4_g1["followup_turns"]["tpot_p50_ms"], i4_g1["followup_turns"]["reusable_history_hit_rate_pct"], "#64748b", 12, -10),
-        ("v4 page=64", i4_p64["followup_turns"]["tpot_p50_ms"], i4_p64["followup_turns"]["reusable_history_hit_rate_pct"], "#0284c7", 10, 16),
-        ("v4 page=32 (甜点)", i4_p32["followup_turns"]["tpot_p50_ms"], i4_p32["followup_turns"]["reusable_history_hit_rate_pct"], "#0d9488", 8, -20),
-        ("v4 page=16 (极值)", i4_p16["followup_turns"]["tpot_p50_ms"], i4_p16["followup_turns"]["reusable_history_hit_rate_pct"], "#0f766e", -10, 18),
+    rows = [
+        ("v4 bond4 TCP (基线)", 0.71, "0.71 GB/s (11.3 ms/次)", "#94a3b8"),
+        ("v5 12并发实测 (p32)", e2e_6a, f"{e2e_6a:.1f} GB/s (0.52 ms · 31×)", "#0284c7"),
+        ("v5 受限内存实测 (TP2)", e2e_6b, f"{e2e_6b:.1f} GB/s (55.7× TCP)", "#0d9488"),
+        ("BM G2L→D2H 峰值", bnc_tp2, f"{bnc_tp2:.1f} GB/s (78× TCP)", "#0f766e"),
+        ("BM 纯 G2L UB 峰值", g2l_tp2, f"{g2l_tp2:.1f} GB/s (277× TCP)", "#115e59"),
     ]
-
-    def sx(v): return ml + ((v - xmin) / (xmax - xmin)) * pw
-    def sy(v): return mt + ph * (1.0 - (v - ymin) / (ymax - ymin))
-
+    # Log-like visual scaling (sqrt) so 0.71 -> 197 GB/s all remain readable
+    import math
+    max_s = math.sqrt(210.0)
     lines = [f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" xmlns="http://www.w3.org/2000/svg">']
-    for yv in [90, 92, 94, 96, 98, 100]:
-        yy = sy(yv)
-        lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{w-mr}" y2="{yy:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
-        lines.append(f'<text x="{ml-7}" y="{yy+4:.1f}" text-anchor="end" font-size="9.5" fill="#475569">{yv}%</text>')
-    for xv in [10.8, 11.0, 11.2, 11.4, 11.6, 11.8, 12.0]:
-        xx = sx(xv)
-        lines.append(f'<line x1="{xx:.1f}" y1="{mt}" x2="{xx:.1f}" y2="{mt+ph}" stroke="#f1f5f9" stroke-width="1"/>')
-        lines.append(f'<text x="{xx:.1f}" y="{mt+ph+14}" text-anchor="middle" font-size="9.3" fill="#475569">{xv:.1f}</text>')
+    lines.append(f'<text x="12" y="15" font-size="9.5" font-weight="700" fill="#475569">双机 Ascend 910C 跨节点 KV 拉取带宽（TP=2 聚合，平方根刻度）</text>')
+    y = mt + 4
+    for idx, (lbl, val, tag, col) in enumerate(rows):
+        bw = max(5.0, (math.sqrt(val) / max_s) * pw)
+        is_hl = idx >= 1
+        fw = "700" if is_hl else "500"
+        lcol = "#0f766e" if is_hl else "#475569"
+        lines.append(f'<text x="{ml-8}" y="{y+13}" text-anchor="end" font-size="9.4" font-weight="{fw}" fill="{lcol}">{lbl}</text>')
+        lines.append(f'<rect x="{ml}" y="{y+1}" width="{bw:.1f}" height="16" rx="3.5" fill="{col}"/>')
+        lines.append(f'<text x="{ml+bw+6:.1f}" y="{y+13}" font-size="9.0" font-weight="{fw}" fill="{col}">{tag}</text>')
+        y += 30
 
-    # 95% target horizontal dashed line
-    y95 = sy(95.0)
-    lines.append(f'<line x1="{ml}" y1="{y95:.1f}" x2="{w-mr}" y2="{y95:.1f}" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4,3"/>')
-    lines.append(f'<text x="{w-mr-4}" y="{y95-4:.1f}" text-anchor="end" font-size="8.8" font-weight="700" fill="#dc2626">目标复用率 95%</text>')
-
-    # Pareto curve connecting p64 -> p32 -> p16
-    p_coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for _, x, y, _, _, _ in pts[1:])
-    lines.append(f'<polyline points="{p_coords}" fill="none" stroke="#0d9488" stroke-width="2.2" stroke-dasharray="5,3"/>')
-
-    # Ideal direction callout in clean right-lower whitespace above G1
-    lines.append(f'<text x="{w-mr-6}" y="{sy(93.1):.1f}" text-anchor="end" font-size="9.0" font-weight="700" fill="#0f766e">↖ 左上更优（低 TPOT + 高复用）</text>')
-
-    lines.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt+ph}" stroke="#64748b" stroke-width="1.4"/>')
-    lines.append(f'<line x1="{ml}" y1="{mt+ph}" x2="{w-mr}" y2="{mt+ph}" stroke="#64748b" stroke-width="1.4"/>')
-    lines.append(f'<text x="15" y="{mt+ph/2:.1f}" text-anchor="middle" font-size="10.2" font-weight="600" fill="#1e293b" transform="rotate(-90 15 {mt+ph/2:.1f})">历史上下文复用率 (%)</text>')
-    lines.append(f'<text x="{ml+pw/2:.1f}" y="{h-7}" text-anchor="middle" font-size="10.0" font-weight="600" fill="#1e293b">续轮解码 TPOT P50 (ms · 6 并发 NPU Graph)</text>')
-
-    for idx, (lbl, xv, yv, col, dx, dy) in enumerate(pts):
-        xx, yy = sx(xv), sy(yv)
-        r = 7 if idx == 2 else 5.5
-        lines.append(f'<circle cx="{xx:.1f}" cy="{yy:.1f}" r="{r}" fill="{col}" stroke="#ffffff" stroke-width="1.8"/>')
-        anchor = "end" if dx < 0 else "start"
-        lines.append(f'<text x="{xx+dx:.1f}" y="{yy+dy:.1f}" text-anchor="{anchor}" font-size="9.3" font-weight="700" fill="{col}">{lbl}</text>')
-        lines.append(f'<text x="{xx+dx:.1f}" y="{yy+dy+11:.1f}" text-anchor="{anchor}" font-size="8.4" fill="#475569">{xv:.2f}ms / {yv:.2f}%</text>')
-
+    by = 186
+    lines.append(f'<rect x="12" y="{by}" width="{w-24}" height="46" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.2"/>')
+    lines.append(f'<text x="22" y="{by+16}" font-size="9.1" font-weight="700" fill="#0f766e">v5 纯 ACL DMA 收益（p32 12并发）：TTFT 均值 187.4→117.9 ms (-37.1%)</text>')
+    lines.append(f'<text x="22" y="{by+30}" font-size="9.0" font-weight="600" fill="#334155">TTFT P99 1705.9→187.1 ms (-89.0%) · 受限内存 P50 272.2→156.4 ms (-42.5%)</text>')
+    lines.append(f'<text x="22" y="{by+42}" font-size="8.6" fill="#475569">零跨机写流量（本机 H2D→L2G 写入 21.7 GB/s TP2）· TransferEngine 零冲突共存</text>')
     lines.append("</svg>")
     return "\n".join(lines)
 
@@ -201,9 +190,9 @@ def panel_d_constrained_eviction():
     pw, ph = w - ml - mr, h - mt - mb
 
     groups = [
-        ("G1 无解码复用\n(等容量 2.3GB)", i5b_g1["followup_turns"]["reusable_history_hit_rate_pct"], i5b_g1["dram_pool_stats"]["broken_chain_orphan_pages"], "#64748b"),
-        ("朴素局部 LRU\n(断链雪崩)", i5b_lru["followup_turns"]["reusable_history_hit_rate_pct"], i5b_lru["dram_pool_stats"]["broken_chain_orphan_pages"], "#dc2626"),
-        ("祖先热度+叶优先\n(本课题策略)", i5b_anc["followup_turns"]["reusable_history_hit_rate_pct"], i5b_anc["dram_pool_stats"]["broken_chain_orphan_pages"], "#0f766e"),
+        ("G1 无解码复用\n(P50 251.5ms)", i5b_g1["followup_turns"]["reusable_history_hit_rate_pct"], i5b_g1["dram_pool_stats"]["broken_chain_orphan_pages"], "#64748b"),
+        ("朴素局部 LRU\n(P50 254.5ms)", i5b_lru["followup_turns"]["reusable_history_hit_rate_pct"], i5b_lru["dram_pool_stats"]["broken_chain_orphan_pages"], "#dc2626"),
+        ("v5 UB+祖先热度\n(P50 156.4ms)", i6_5b["followup_turns"]["reusable_history_hit_rate_pct"], i6_5b["dram_pool_stats"]["broken_chain_orphan_pages"], "#0f766e"),
     ]
 
     ymax_r = 78.0
@@ -255,8 +244,8 @@ def panel_d_constrained_eviction():
         lines.append(f'<text x="{cx:.1f}" y="{mt+ph+28}" text-anchor="middle" font-size="8.4" fill="#475569">{p1}</text>')
 
     # Clean callout badge in top whitespace well above bars
-    lines.append(f'<rect x="{ml+34}" y="{mt+1}" width="{pw-68:.1f}" height="18" rx="4" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>')
-    lines.append(f'<text x="{ml+pw/2:.1f}" y="{mt+13}" text-anchor="middle" font-size="8.8" font-weight="700" fill="#0f766e">对比朴素 LRU：复用 +11.2pp · 孤儿页 -80.5% · P99 TTFT -29.2%</text>')
+    lines.append(f'<rect x="{ml+18}" y="{mt+1}" width="{pw-36:.1f}" height="18" rx="4" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>')
+    lines.append(f'<text x="{ml+pw/2:.1f}" y="{mt+13}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#0f766e">vs LRU：复用 +13.3pp · 孤儿页 -83.3% · P50 TTFT -37.8% vs G1</text>')
     lines.append("</svg>")
     return "\n".join(lines)
 
@@ -285,8 +274,8 @@ body {{
     {panel_a_12c_redundant_stacked()}
   </div>
   <div class="panel">
-    <div class="p-title">(b) Ascend 910C 静态图分页粒度帕累托曲线（Iter 4）</div>
-    {panel_b_pareto_curve()}
+    <div class="p-title">(b) MemFabric UB/HCCS SDMA 零拷贝数据面带宽与延迟提速（Iter 6）</div>
+    {panel_b_memfabric_ub_speedup()}
   </div>
   <div class="panel">
     <div class="p-title">(c) 12 并发稳态解码 TPOT 稳定性与 v4 热路径遥测</div>

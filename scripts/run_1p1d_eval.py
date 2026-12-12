@@ -135,7 +135,12 @@ def cleanup_containers(clean_shm: bool = False):
 def run_eval(args):
     cleanup_containers(clean_shm=False)
 
-    extra_cfg = {
+    is_bm = (args.transport == "memfabric_bm")
+    bm_world_size = 4 if args.decode_offload else 2
+    bm_store_ip = NODE_D_IP if args.decode_offload else NODE_P_IP
+    bm_store_url = f"tcp://{bm_store_ip}:24727"
+
+    base_extra_cfg = {
         "backend_name": "superpod_dram",
         "module_path": "superpod_dram_store",
         "class_name": "SuperPodDramStore",
@@ -149,12 +154,23 @@ def run_eval(args):
         "enable_nonblocking_reap": not args.disable_nonblocking_reap,
         "enable_fastpath_skip": not args.disable_fastpath_skip,
         "decode_stats_path": f"/exp/logs/decode_offload_stats_{args.label}.json",
+        "transport": args.transport,
+        "interface_v1": 1 if is_bm else 0,
+        "bm_store_url": bm_store_url,
+        "bm_world_size": bm_world_size,
+        "bm_local_dram_gib": args.bm_local_dram_gib,
+        "bm_read_mode": args.bm_read_mode,
+        "bm_write_mode": args.bm_write_mode,
+        "bm_init_delay_s": 4.0,
     }
-    extra_cfg_json = json.dumps(extra_cfg, separators=(",", ":"))
+    extra_cfg_p = dict(base_extra_cfg, bm_rank_base=(2 if args.decode_offload else 0))
+    extra_cfg_d = dict(base_extra_cfg, bm_rank_base=0)
+    extra_cfg_p_json = json.dumps(extra_cfg_p, separators=(",", ":"))
+    extra_cfg_d_json = json.dumps(extra_cfg_d, separators=(",", ":"))
 
     print(
-        f"=== [1/5] Starting D-Local Host DRAM KV Pool on {NODE_D_IP}:25880 "
-        f"(lag={args.async_lag_ms}ms, max_pages={args.dram_max_pages}, policy={args.dram_eviction_policy}) ===",
+        f"=== [1/5] Starting Metadata/DRAM Pool on {NODE_D_IP}:25880 "
+        f"(transport={args.transport}, lag={args.async_lag_ms}ms, max_pages={args.dram_max_pages}, policy={args.dram_eviction_policy}) ===",
         flush=True,
     )
     remote(
@@ -214,7 +230,7 @@ docker logs exp-dram-pool32; exit 1"""
         f"--disable-cuda-graph --return-output-ids --enable-cache-report --enable-metrics --trust-remote-code "
         f"--enable-hierarchical-cache {p_hicache_mem_arg} --hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
         f"--hicache-write-policy write_through --hicache-storage-backend dynamic --hicache-storage-prefetch-policy wait_complete "
-        f"--hicache-storage-backend-extra-config '{extra_cfg_json}' > /exp/logs/prefill_{args.label}.log 2>&1"
+        f"--hicache-storage-backend-extra-config '{extra_cfg_p_json}' > /exp/logs/prefill_{args.label}.log 2>&1"
     )
     prefill_b64 = base64.b64encode(prefill_inner.encode("utf-8")).decode("ascii")
     remote(
@@ -251,7 +267,7 @@ tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1"""
             f"--disaggregation-decode-enable-offload-kvcache "
             f"--hicache-mem-layout page_first_direct --hicache-io-backend {args.io_backend} "
             f"--hicache-storage-backend dynamic "
-            f"--hicache-storage-backend-extra-config '{extra_cfg_json}' "
+            f"--hicache-storage-backend-extra-config '{extra_cfg_d_json}' "
         )
     graph_args = (
         "--cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 9 10 11 12 16"
@@ -336,6 +352,28 @@ docker logs exp-pd-router23; exit 1"""
         ),
         45,
     )
+
+    if is_bm:
+        print(f"=== [4b/5] Waiting for MemFabric BigMemory Pool ({bm_world_size}/{bm_world_size} ranks joined) ===", flush=True)
+        remote(
+            NODE_P_SUFFIX,
+            sudo_wrap(
+                f"""docker run --rm --net=host -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e PYTHONPATH=/exp -v {REMOTE_P_DIR}:/exp \
+  --entrypoint python3 {IMAGE} -c "
+import sys, time, superpod_dram_store as s
+for _ in range(90):
+    st = s.admin_cmd('{NODE_D_IP}', 25880, 'stats')
+    r = st.get('bm_ranks_ready', 0)
+    if r >= {bm_world_size}:
+        print(f'BM_POOL_READY ({{r}}/{bm_world_size})', flush=True)
+        sys.exit(0)
+    time.sleep(1.0)
+print(f'BM_POOL_TIMEOUT (ready={{r}}/{bm_world_size})', flush=True)
+sys.exit(1)
+" || (tail -n 60 {REMOTE_P_DIR}/logs/prefill_{args.label}.log; exit 1)"""
+            ),
+            120,
+        )
 
     if args.two_pass_steady:
         print(f"=== [5a/5] Pass-1 Full-Shape Steady-State Warmup ({args.label}) ===", flush=True)
@@ -450,6 +488,10 @@ if __name__ == "__main__":
     ap.add_argument("--enable-batch-get", action="store_true")
     ap.add_argument("--enable-npu-graph-decode", action="store_true")
     ap.add_argument("--io-backend", type=str, default="direct", choices=["direct", "kernel_ascend"])
+    ap.add_argument("--transport", type=str, default="tcp", choices=["tcp", "memfabric_bm"])
+    ap.add_argument("--bm-read-mode", type=str, default="g2l_bounce", choices=["g2l_bounce", "g2h"])
+    ap.add_argument("--bm-write-mode", type=str, default="h2d_l2g_bounce", choices=["h2d_l2g_bounce", "h2g"])
+    ap.add_argument("--bm-local-dram-gib", type=int, default=2)
     ap.add_argument("--async-lag-ms", type=float, default=120.0)
     ap.add_argument("--dram-max-pages", type=int, default=0)
     ap.add_argument(

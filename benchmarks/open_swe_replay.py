@@ -120,28 +120,33 @@ async def replay_trajectory(
     router_url: str,
     tokenizer,
     run_uid: str,
+    session_salt8: str,
     traj_idx: int,
     traj: dict,
     max_turns: int,
     inter_turn_sleep_s: float,
     sem: asyncio.Semaphore | None,
+    max_init_tokens: int = 1536,
+    max_obs_tokens: int = 480,
 ) -> dict:
     # Pre-tokenize init prompt and ALL tool observations before timed loop so tight-loop
-    # inter-turn dispatch achieves true <1 ms gap (no tokenizer CPU jitter between turns!)
+    # inter-turn dispatch achieves true <1 ms gap (no tokenizer CPU jitter between turns!).
+    # Fixed-width 8-digit decimal salt guarantees identical BPE token lengths across Pass-1 & Pass-2
+    # while keeping prefix hashes 100% disjoint.
     init_ids = tokenizer.encode(
-        f"[session:{run_uid}:{traj_idx}]\n" + traj["init_prompt_text"],
+        f"[session:{session_salt8}:{traj_idx:02d}]\n" + traj["init_prompt_text"],
         add_special_tokens=False,
     )
-    if len(init_ids) > 1536:
-        init_ids = init_ids[:1536]
+    if len(init_ids) > max_init_tokens:
+        init_ids = init_ids[:max_init_tokens]
 
     turns = traj["turns"][:max_turns]
     pretok_obs: list[list[int]] = []
     for t_cfg in turns:
         obs_text = t_cfg.get("tool_obs_text") or ""
         obs_ids = tokenizer.encode("\n" + obs_text + "\n", add_special_tokens=False) if obs_text else []
-        if len(obs_ids) > 480:
-            obs_ids = obs_ids[:480]
+        if len(obs_ids) > max_obs_tokens:
+            obs_ids = obs_ids[:max_obs_tokens]
         pretok_obs.append(obs_ids)
 
     extra_key = f"{run_uid}-traj-{traj_idx}"
@@ -269,6 +274,7 @@ async def main_async(args):
                 ordered.append(by_sp[sp][k])
     trajs = ordered[: args.num_trajectories]
     run_uid = f"{args.label}-{uuid.uuid4().hex[:6]}"
+    session_salt8 = f"{uuid.uuid4().int % 100000000:08d}"
 
     timeout = aiohttp.ClientTimeout(total=900)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -316,11 +322,14 @@ async def main_async(args):
                     args.router_url,
                     tokenizer,
                     run_uid,
+                    session_salt8,
                     i,
                     tr,
                     max_turns=args.max_turns,
                     inter_turn_sleep_s=args.inter_turn_ms / 1000.0,
                     sem=sem,
+                    max_init_tokens=args.max_init_tokens,
+                    max_obs_tokens=args.max_obs_tokens,
                 )
                 for i, tr in enumerate(trajs)
             ]
@@ -378,6 +387,8 @@ if __name__ == "__main__":
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--inter-turn-ms", type=float, default=0.0)
+    ap.add_argument("--max-init-tokens", type=int, default=1536)
+    ap.add_argument("--max-obs-tokens", type=int, default=480)
     ap.add_argument("--skip-warmup", action="store_true")
     ap.add_argument("--steady-state-warmup", action="store_true")
     ap.add_argument("--dram-clear-host", type=str, default="")
